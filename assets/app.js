@@ -733,6 +733,9 @@
         '<label class="field"><span>' + esc(t('nickname')) + '</span><input class="input" name="name" placeholder="' + esc(t('nicknamePh')) + '" required></label>' +
         '<div class="grid-2"><label class="field"><span>' + esc(t('patientName')) + '</span><input class="input" name="patient" required></label>' +
         '<label class="field"><span>' + esc(t('phoneWa')) + '</span><input class="input" type="tel" name="phone" placeholder="+9665XXXXXXXX" required></label></div>';
+    } else if (m.type === 'confirm') {
+      return '<div class="modal-bg" data-act="modalBg"><div class="modal" role="alertdialog" aria-modal="true" style="max-width:400px"><p style="font-size:16px;font-weight:600;margin-bottom:18px">' + esc(t(m.msg)) + '</p>' +
+        '<div class="modal-f"><button type="button" class="btn btn-ghost" data-act="closeModal">' + esc(t('cancel')) + '</button><button type="button" class="btn btn-danger" data-act="' + esc(m.act) + '" data-id="' + esc(m.id) + '" data-ok="1">' + esc(t('confirmYes')) + '</button></div></div></div>';
     } else return '';
     return '<div class="modal-bg" data-act="modalBg"><form class="modal form-stack" data-form="' + form + '" role="dialog" aria-modal="true" aria-label="' + esc(title) + '" novalidate>' +
       '<div class="modal-h"><h3>' + esc(title) + '</h3><button type="button" class="icon-btn sm" data-act="closeModal" aria-label="' + esc(t('close')) + '">' + ic('x', 'ic-sm') + '</button></div>' +
@@ -878,6 +881,8 @@
       u.pass = hash(p1); db.save(); toast(t('tPass')); render();
     },
   };
+  // In-page confirmation (browser confirm() is blocked in some embeds).
+  function ask(msgKey, act, id) { S.modal = { type: 'confirm', msg: msgKey, act, id: id || '' }; S.modalError = ''; render(); }
   function closeModal() { S.modal = null; S.modalError = ''; render(); }
 
   const ACTIONS = {
@@ -898,8 +903,8 @@
     modalBg(el, e) { if (e.target === el) closeModal(); },
     addTime() { const box = $('#timeRows'); box.insertAdjacentHTML('beforeend', timeRow('12:00')); box.lastElementChild.querySelector('input').focus(); },
     rmTime(el) { const box = $('#timeRows'); if (box.children.length > 1) el.parentElement.remove(); },
-    delMed(el) { if (!confirm(t('confirmDelMed'))) return; const d = curDevice(); d.meds = d.meds.filter((m) => m.id !== el.dataset.id); logAct(d, 'a_saved', { what: 'w_schedule' }); db.save(); render(); },
-    delCg(el) { if (!confirm(t('confirmDelCg'))) return; const d = curDevice(); d.caregivers = d.caregivers.filter((c) => c.id !== el.dataset.id); logAct(d, 'a_saved', { what: 'w_caregivers' }); db.save(); render(); },
+    delMed(el) { if (!el.dataset.ok) return ask('confirmDelMed', 'delMed', el.dataset.id); const d = curDevice(); d.meds = d.meds.filter((m) => m.id !== el.dataset.id); logAct(d, 'a_saved', { what: 'w_schedule' }); S.modal = null; db.save(); render(); },
+    delCg(el) { if (!el.dataset.ok) return ask('confirmDelCg', 'delCg', el.dataset.id); const d = curDevice(); d.caregivers = d.caregivers.filter((c) => c.id !== el.dataset.id); logAct(d, 'a_saved', { what: 'w_caregivers' }); S.modal = null; db.save(); render(); },
     cgUp(el) { const d = curDevice(); const i = d.caregivers.findIndex((c) => c.id === el.dataset.id); if (i > 0) { const [c] = d.caregivers.splice(i, 1); d.caregivers.splice(i - 1, 0, c); db.save(); render(); } },
     segRadio(el) { const r = el.parentElement.querySelector('input'); r.checked = true; el.closest('.seg').querySelectorAll('button').forEach((b) => b.classList.toggle('on', b === el)); },
     setTime(el) { S.user.settings.timeFormat = el.dataset.v; db.save(); render(); },
@@ -912,14 +917,14 @@
       setTimeout(() => { d.state = 'online'; d.lastSync = Date.now(); logAct(d, 'a_restart', {}); db.save(); render(); }, 2500);
     },
     fwUpdate() { const d = curDevice(); d.firmware = CONFIG.latestFirmware; logAct(d, 'a_fw', { v: d.firmware }, 'ok'); db.save(); toast(t('tSaved')); render(); },
-    removeDevice() {
-      if (!confirm(t('confirmRemove'))) return;
-      const d = curDevice(); S.db.devices = S.db.devices.filter((x) => x.id !== d.id);
+    removeDevice(el) {
+      if (!el.dataset.ok) return ask('confirmRemove', 'removeDevice');
+      S.modal = null; const d = curDevice(); S.db.devices = S.db.devices.filter((x) => x.id !== d.id);
       const next = db.myDevices()[0]; S.deviceId = next ? next.id : null; S.user.lastDevice = S.deviceId; S.tab = 'home';
       db.save(); render(); toast(t('tRemoved'));
     },
     signOut() { store.del(KEY_SESSION); S.user = null; S.authView = 'login'; S.tab = 'home'; render(); toast(t('tSignedOut')); },
-    resetDemo() { if (!confirm(t('confirmReset'))) return; db.reset(); store.del(KEY_SESSION); S.user = null; S.authView = 'login'; render(); },
+    resetDemo(el) { if (!el.dataset.ok) return ask('confirmReset', 'resetDemo'); S.modal = null; db.reset(); store.del(KEY_SESSION); S.user = null; S.authView = 'login'; render(); },
   };
   function setLang(l) { S.lang = l === 'en' ? 'en' : 'ar'; store.set(KEY_LANG, S.lang); render(); }
 
