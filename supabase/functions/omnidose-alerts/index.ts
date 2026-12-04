@@ -110,6 +110,17 @@ async function appendMessages(id: string, msgs: Msg[], patch: Json = {}) {
   return data;
 }
 
+async function findUserByEmail(email: string) {
+  for (let page = 1; page <= 20; page++) {
+    const { data, error } = await admin.auth.admin.listUsers({ page, perPage: 200 });
+    if (error) return null;
+    const hit = data.users.find((u) => (u.email ?? '').toLowerCase() === email);
+    if (hit) return hit;
+    if (data.users.length < 200) break;
+  }
+  return null;
+}
+
 function withDemoPhones(dev: Json) {
   if (!DEMO_PHONE) return dev;
   const d = structuredClone(dev);
@@ -123,19 +134,26 @@ function withDemoPhones(dev: Json) {
 async function seedDemo(req: Request, body: Json) {
   const devices: Json[] = Array.isArray(body.devices) ? body.devices.filter((d: Json) => DEMO_DEVICE_IDS.includes(d?.id)) : [];
 
-  // Find or create the demo user.
-  let { data: prof } = await admin.from('profiles').select('id').ilike('username', 'asim').maybeSingle();
-  if (!prof) {
-    const { data, error } = await admin.auth.admin.createUser({
-      email: DEMO_EMAIL,
-      password: DEMO_PASSWORD,
-      email_confirm: true,
-      user_metadata: { username: 'Asim', name: 'Asim', phone: DEMO_PHONE || '+966500000001', role: 'caregiver' },
-    });
-    if (error) return json({ error: 'Could not create demo user: ' + error.message }, 500);
-    prof = { id: data.user.id };
+  // Find or create the demo user (and repair it if the login exists without a profile).
+  const { data: prof, error: profErr } = await admin.from('profiles').select('id').ilike('username', 'asim').maybeSingle();
+  if (profErr) return json({ error: 'Database not ready (run supabase/schema.sql): ' + profErr.message }, 500);
+  let demoId = prof?.id as string | undefined;
+  if (!demoId) {
+    const meta = { username: 'Asim', name: 'Asim', phone: DEMO_PHONE || '+966500000001', role: 'caregiver' };
+    const { data, error } = await admin.auth.admin.createUser({ email: DEMO_EMAIL, password: DEMO_PASSWORD, email_confirm: true, user_metadata: meta });
+    if (data?.user) {
+      demoId = data.user.id;
+    } else {
+      // The login already exists (e.g. created before the database was set up): reuse it.
+      const existing = await findUserByEmail(DEMO_EMAIL);
+      if (!existing) return json({ error: 'Could not create demo user: ' + (error?.message ?? 'unknown error') }, 500);
+      demoId = existing.id;
+      await admin.auth.admin.updateUserById(demoId, { password: DEMO_PASSWORD, email_confirm: true, user_metadata: meta });
+    }
+    // Make sure the profile exists (the sign-up trigger may not have been installed yet).
+    const { error: upErr } = await admin.from('profiles').upsert({ id: demoId, username: meta.username, name: meta.name, phone: meta.phone, role: meta.role }, { onConflict: 'id' });
+    if (upErr) return json({ error: 'Could not create demo profile: ' + upErr.message }, 500);
   }
-  const demoId = prof.id as string;
 
   // Reset is only allowed for the demo user themself.
   if (body.reset) {
