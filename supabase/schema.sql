@@ -60,6 +60,9 @@ create policy "devices: own" on public.devices for all
 drop policy if exists "alert_tests: read own" on public.alert_tests;
 create policy "alert_tests: read own" on public.alert_tests for select using (auth.uid() = owner_id);
 
+-- New Supabase projects no longer grant table access automatically, so grant it explicitly.
+grant usage on schema public to authenticated, service_role;
+grant all on public.profiles, public.devices, public.alert_tests to service_role;
 grant select, update                 on public.profiles    to authenticated;
 grant select, insert, update, delete on public.devices     to authenticated;
 grant select                         on public.alert_tests to authenticated;
