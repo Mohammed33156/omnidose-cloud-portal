@@ -65,6 +65,33 @@
       x-init="init()"
       x-cloak>
 
+  <!-- SIMULATED PATIENT PUSH NOTIFICATION BANNER (TOP OVERLAY) -->
+  <div x-show="patientAlert.show"
+       x-transition:enter="transition ease-out duration-300"
+       x-transition:enter-start="opacity-0 -translate-y-4"
+       x-transition:enter-end="opacity-100 translate-y-0"
+       x-transition:leave="transition ease-in duration-200"
+       x-transition:leave-start="opacity-100 translate-y-0"
+       x-transition:leave-end="opacity-0 -translate-y-4"
+       class="fixed top-4 inset-x-4 z-50 max-w-lg mx-auto">
+    <div class="bg-white/95 backdrop-blur-xl border-2 border-brand-500 rounded-3xl p-4 shadow-2xl flex items-start gap-3.5">
+      <div class="w-11 h-11 rounded-2xl bg-brand-600 text-white flex items-center justify-center shrink-0 text-lg">
+        <i class="fa-solid fa-bell-concierge"></i>
+      </div>
+      <div class="flex-1 min-w-0">
+        <div class="flex items-center justify-between gap-2">
+          <span class="text-[11px] font-extrabold uppercase tracking-wider text-brand-600" x-text="t('patientAlertBadge')"></span>
+          <span class="text-[11px] text-slate-400" x-text="t('justNow')"></span>
+        </div>
+        <p class="text-sm font-bold text-slate-900 mt-0.5" x-text="patientAlert.title"></p>
+        <p class="text-xs text-slate-600 mt-1 leading-relaxed" x-text="patientAlert.body"></p>
+      </div>
+      <button @click="patientAlert.show = false" class="text-slate-400 hover:text-slate-700 p-1">
+        <i class="fa-solid fa-xmark"></i>
+      </button>
+    </div>
+  </div>
+
   <!-- MINIMAL TOP BAR -->
   <header class="bg-white/90 backdrop-blur-md border-b border-slate-200/80 sticky top-0 z-30">
     <div class="max-w-4xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-2.5">
@@ -142,8 +169,10 @@
               x-text="t('navDosingSchedule')"></button>
       <button @click="tab = 'settings'"
               :class="tab === 'settings' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600 hover:text-slate-900'"
-              class="px-5 py-2 rounded-xl text-sm font-bold transition"
-              x-text="t('navSettings')"></button>
+              class="px-5 py-2 rounded-xl text-sm font-bold transition flex items-center gap-2">
+        <span x-text="t('navSettings')"></span>
+        <span class="text-[10px] px-2 py-0.5 rounded-full bg-brand-100 text-brand-700 font-extrabold">QA</span>
+      </button>
     </div>
 
     <!-- ===================================== -->
@@ -438,9 +467,113 @@
     </div>
 
     <!-- ===================================== -->
-    <!-- TAB 3: SETTINGS & CLOUD SYNC          -->
+    <!-- TAB 3: SETTINGS & DEVELOPER QA        -->
     <!-- ===================================== -->
     <div x-show="tab === 'settings'" class="space-y-6">
+
+      <!-- DEVELOPER TEST SCENARIO: CAREGIVER WHATSAPP & PATIENT ALERT -->
+      <div class="soft-card rounded-3xl p-6 sm:p-8 space-y-5 border-2 border-brand-500/40 bg-gradient-to-b from-brand-50/40 to-white">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <span class="inline-flex items-center gap-1.5 text-[11px] font-extrabold uppercase tracking-wider px-2.5 py-1 rounded-full bg-brand-100 text-brand-700 mb-1.5">
+              <i class="fa-solid fa-flask"></i>
+              <span x-text="t('devSandboxBadge')"></span>
+            </span>
+            <h2 class="text-lg font-bold text-slate-900" x-text="t('devTestTitle')"></h2>
+            <p class="text-sm text-slate-500" x-text="t('devTestDesc')"></p>
+          </div>
+        </div>
+
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
+          <!-- Caregiver WhatsApp Number -->
+          <div>
+            <label class="text-xs font-bold text-slate-700 block mb-1.5" x-text="t('caregiverPhoneLabel')"></label>
+            <div class="relative">
+              <i class="fa-brands fa-whatsapp text-emerald-600 text-base absolute ltr:left-3.5 rtl:right-3.5 top-1/2 -translate-y-1/2"></i>
+              <input type="tel"
+                     dir="ltr"
+                     x-model="caregiverPhone"
+                     @input="saveAll()"
+                     placeholder="+966 50 123 4567"
+                     class="w-full bg-white border border-slate-200 rounded-xl ltr:pl-10 ltr:pr-4 rtl:pr-10 rtl:pl-4 py-3 text-sm font-semibold text-slate-900 focus:outline-none focus:border-brand-500 text-left" />
+            </div>
+          </div>
+
+          <!-- Patient Name -->
+          <div>
+            <label class="text-xs font-bold text-slate-700 block mb-1.5" x-text="t('patientNameLabel')"></label>
+            <input type="text"
+                   x-model="patientName"
+                   @input="saveAll()"
+                   :placeholder="t('patientPlaceholder')"
+                   class="w-full bg-white border border-slate-200 rounded-xl px-4 py-3 text-sm font-semibold text-slate-900 focus:outline-none focus:border-brand-500" />
+          </div>
+        </div>
+
+        <!-- Scenario Type Selector -->
+        <div>
+          <label class="text-xs font-bold text-slate-700 block mb-2" x-text="t('alertScenarioLabel')"></label>
+          <div class="grid grid-cols-2 sm:grid-cols-4 gap-2">
+            <button type="button" @click="testScenario = 'dose_completed'"
+                    :class="testScenario === 'dose_completed' ? 'bg-brand-600 text-white border-brand-600' : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'"
+                    class="py-2.5 px-3 rounded-xl border text-xs font-bold transition"
+                    x-text="t('scenDoseDone')"></button>
+            <button type="button" @click="testScenario = 'missed_dose'"
+                    :class="testScenario === 'missed_dose' ? 'bg-amber-500 text-white border-amber-500' : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'"
+                    class="py-2.5 px-3 rounded-xl border text-xs font-bold transition"
+                    x-text="t('scenMissedDose')"></button>
+            <button type="button" @click="testScenario = 'low_reservoir'"
+                    :class="testScenario === 'low_reservoir' ? 'bg-sky-600 text-white border-sky-600' : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'"
+                    class="py-2.5 px-3 rounded-xl border text-xs font-bold transition"
+                    x-text="t('scenLowTank')"></button>
+            <button type="button" @click="testScenario = 'emergency_stop'"
+                    :class="testScenario === 'emergency_stop' ? 'bg-rose-600 text-white border-rose-600' : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'"
+                    class="py-2.5 px-3 rounded-xl border text-xs font-bold transition"
+                    x-text="t('scenEmergency')"></button>
+          </div>
+        </div>
+
+        <!-- Live Dual Notification Preview (Patient + Caregiver WhatsApp) -->
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <div class="p-3.5 rounded-2xl bg-slate-50 border border-slate-200/80 space-y-1">
+            <span class="text-[11px] font-bold text-slate-500 flex items-center gap-1.5">
+              <i class="fa-solid fa-mobile-screen text-brand-600"></i>
+              <span x-text="t('patientPreviewTitle')"></span>
+            </span>
+            <p class="text-xs text-slate-700 leading-relaxed" x-text="buildPatientMessage()"></p>
+          </div>
+
+          <div class="p-3.5 rounded-2xl bg-emerald-50/60 border border-emerald-200/80 space-y-1">
+            <span class="text-[11px] font-bold text-emerald-700 flex items-center gap-1.5">
+              <i class="fa-brands fa-whatsapp text-emerald-600"></i>
+              <span x-text="t('caregiverPreviewTitle')"></span>
+            </span>
+            <p class="text-xs text-slate-700 leading-relaxed" x-text="buildCaregiverWhatsappMessage()"></p>
+          </div>
+        </div>
+
+        <!-- Launch WhatsApp Option + Trigger Buttons -->
+        <div class="flex items-center gap-2.5 pt-1">
+          <input id="directWaCheck" type="checkbox" x-model="openWhatsappApp" class="w-4 h-4 rounded accent-emerald-600 cursor-pointer" />
+          <label for="directWaCheck" class="text-xs font-medium text-slate-600 cursor-pointer" x-text="t('openWaDirectlyLabel')"></label>
+        </div>
+
+        <div class="flex flex-col sm:flex-row gap-3">
+          <button type="button"
+                  @click="runCaregiverWhatsappTest()"
+                  class="flex-1 py-4 px-5 rounded-2xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-sm shadow-md shadow-emerald-600/20 flex items-center justify-center gap-2.5 transition">
+            <i class="fa-brands fa-whatsapp text-lg"></i>
+            <span x-text="t('sendWhatsappTestBtn')"></span>
+          </button>
+
+          <button type="button"
+                  @click="simulatePatientAlertOnly()"
+                  class="py-4 px-5 rounded-2xl bg-slate-900 hover:bg-slate-800 text-white font-bold text-sm flex items-center justify-center gap-2 transition">
+            <i class="fa-solid fa-bell"></i>
+            <span x-text="t('mimicPatientOnlyBtn')"></span>
+          </button>
+        </div>
+      </div>
 
       <!-- Device Name & Wi-Fi Card -->
       <div class="soft-card rounded-3xl p-6 sm:p-8 space-y-5">
@@ -561,6 +694,13 @@
         wifiPass: '',
         webhookUrl: 'https://hook.eu2.make.com/omnidose-telemetry-ingest',
 
+        // Developer Test Scenario State
+        caregiverPhone: '',
+        patientName: 'Ahmed Al-Mansoor',
+        testScenario: 'dose_completed',
+        openWhatsappApp: true,
+        patientAlert: { show: false, title: '', body: '' },
+
         toast: { show: false, type: 'success', message: '' },
 
         translations: {
@@ -576,6 +716,7 @@
             statusRestarting: 'Restarting Device...',
             statusOnline: 'Online',
             updated: 'Updated',
+            justNow: 'Just now',
             configuredDose: 'Configured Dose',
             ml: 'mL',
             activeTimers: 'active timers',
@@ -634,7 +775,25 @@
             confirmReset: 'Reset device to factory defaults?',
             presetMorning: 'Morning Dose',
             presetAfternoon: 'Afternoon Dose',
-            presetEvening: 'Evening Dose'
+            presetEvening: 'Evening Dose',
+            // Developer QA Translations
+            devSandboxBadge: 'Developer QA Sandbox',
+            devTestTitle: 'Caregiver WhatsApp & Patient Alert Simulator',
+            devTestDesc: 'Enter a caregiver WhatsApp number to test end-to-end patient notifications and caregiver WhatsApp alerts.',
+            caregiverPhoneLabel: 'Caregiver WhatsApp Number (with country code)',
+            patientNameLabel: 'Patient Name',
+            patientPlaceholder: 'Enter patient name',
+            alertScenarioLabel: 'Select Test Notification Scenario',
+            scenDoseDone: 'Dose Completed',
+            scenMissedDose: 'Missed Dose',
+            scenLowTank: 'Low Reservoir',
+            scenEmergency: 'Emergency Stop',
+            patientPreviewTitle: 'Patient Screen Alert Preview',
+            caregiverPreviewTitle: 'Caregiver WhatsApp Message Preview',
+            openWaDirectlyLabel: 'Also open WhatsApp directly (wa.me) with pre-filled message',
+            sendWhatsappTestBtn: 'Send WhatsApp to Caregiver',
+            mimicPatientOnlyBtn: 'Mimic Patient Alert',
+            patientAlertBadge: 'OMNIDOSE Patient Notification'
           },
           ar: {
             navOverview: 'نظرة عامة',
@@ -648,6 +807,7 @@
             statusRestarting: 'جاري إعادة تشغيل الجهاز...',
             statusOnline: 'متصل',
             updated: 'آخر تحديث',
+            justNow: 'الآن',
             configuredDose: 'الجرعة المضبوطة',
             ml: 'مل',
             activeTimers: 'مؤقتات نشطة',
@@ -706,7 +866,25 @@
             confirmReset: 'هل تريد إعادة ضبط الجهاز إلى إعدادات المصنع؟',
             presetMorning: 'جرعة الصباح',
             presetAfternoon: 'جرعة الظهيرة',
-            presetEvening: 'جرعة المساء'
+            presetEvening: 'جرعة المساء',
+            // Developer QA Translations
+            devSandboxBadge: 'بيئة اختبار المطورين',
+            devTestTitle: 'محاكاة إشعارات المريض ورسائل واتساب لمقدم الرعاية',
+            devTestDesc: 'أدخل رقم واتساب لمقدم الرعاية لاختبار إشعارات المريض وإرسال تنبيه واتساب فوري.',
+            caregiverPhoneLabel: 'رقم واتساب مقدم الرعاية (مع رمز الدولة)',
+            patientNameLabel: 'اسم المريض',
+            patientPlaceholder: 'أدخل اسم المريض',
+            alertScenarioLabel: 'اختر سيناريو الإشعار للاختبار',
+            scenDoseDone: 'اكتمال الجرعة',
+            scenMissedDose: 'جرعة فائتة',
+            scenLowTank: 'انخفاض الخزان',
+            scenEmergency: 'إيقاف طارئ',
+            patientPreviewTitle: 'معاينة إشعار شاشة المريض',
+            caregiverPreviewTitle: 'معاينة رسالة واتساب لمقدم الرعاية',
+            openWaDirectlyLabel: 'فتح تطبيق واتساب مباشرة (wa.me) مع الرسالة الجاهزة',
+            sendWhatsappTestBtn: 'إرسال واتساب لمقدم الرعاية',
+            mimicPatientOnlyBtn: 'محاكاة إشعار المريض',
+            patientAlertBadge: 'إشعار المريض — OMNIDOSE'
           }
         },
 
@@ -788,6 +966,10 @@
           if (savedSched) { try { this.schedules = JSON.parse(savedSched); } catch (e) {} }
           const savedHook = localStorage.getItem('omni_simple_webhook');
           if (savedHook) this.webhookUrl = savedHook;
+          const savedPhone = localStorage.getItem('omni_caregiver_phone');
+          if (savedPhone) this.caregiverPhone = savedPhone;
+          const savedPatient = localStorage.getItem('omni_patient_name');
+          if (savedPatient) this.patientName = savedPatient;
 
           this.updateLastSync();
           setInterval(() => {
@@ -807,6 +989,8 @@
           localStorage.setItem('omni_simple_devices', JSON.stringify(this.devices));
           localStorage.setItem('omni_simple_schedules', JSON.stringify(this.schedules));
           localStorage.setItem('omni_simple_webhook', this.webhookUrl);
+          localStorage.setItem('omni_caregiver_phone', this.caregiverPhone);
+          localStorage.setItem('omni_patient_name', this.patientName);
         },
 
         friendlyStatusLabel() {
@@ -874,6 +1058,10 @@
               return ar ? `تم تحديث إعدادات ${item.device}` : `Updated settings for ${item.device}`;
             case 'webhook_test':
               return ar ? 'تم إرسال تجربة إلى Make.com' : 'Sent test event to Make.com webhook';
+            case 'qa_whatsapp_test':
+              return ar ? `اختبار واتساب لمقدم الرعاية (${item.phone}) وإشعار المريض` : `QA Test: WhatsApp alert sent to caregiver (${item.phone}) & patient notified`;
+            case 'qa_patient_only':
+              return ar ? `محاكاة إشعار المريض (${item.patient})` : `QA Test: Simulated patient notification for ${item.patient}`;
             case 'restarting':
               return ar ? `جاري إعادة تشغيل ${item.device}...` : `Restarting ${item.device}...`;
             case 'online':
@@ -882,6 +1070,143 @@
               return ar ? `تمت إعادة ضبط المصنع للجهاز ${item.device}` : `Factory reset performed on ${item.device}`;
             default:
               return item.text || '';
+          }
+        },
+
+        // Developer Test Message Builders
+        buildPatientMessage() {
+          const dose = Number(this.currentDevice.targetDoseMl).toFixed(1);
+          const name = this.patientName || (this.lang === 'ar' ? 'المريض' : 'Patient');
+          if (this.lang === 'ar') {
+            const map = {
+              dose_completed: `مرحباً ${name}، تم ضخ جرعتك (${dose} مل) بنجاح من جهاز ${this.currentDevice.name}.`,
+              missed_dose: `تذكير يا ${name}: حان موعد جرعتك (${dose} مل) على جهاز ${this.currentDevice.name}.`,
+              low_reservoir: `تنبيه: مستوى المحلول في ${this.currentDevice.name} منخفض (${this.currentDevice.reservoirPct}%). يرجى إعادة التعبئة.`,
+              emergency_stop: `تنبيه هام: تم إيقاف ضخ الجرعة مؤقتاً على جهاز ${this.currentDevice.name}.`
+            };
+            return map[this.testScenario];
+          }
+          const map = {
+            dose_completed: `Hi ${name}, your ${dose} mL dose has been dispensed by ${this.currentDevice.name}.`,
+            missed_dose: `Reminder for ${name}: Your scheduled ${dose} mL dose on ${this.currentDevice.name} is due now.`,
+            low_reservoir: `Notice: Solution reservoir on ${this.currentDevice.name} is low (${this.currentDevice.reservoirPct}%). Please refill soon.`,
+            emergency_stop: `Alert: Dosing has been halted on ${this.currentDevice.name} due to an Emergency Stop.`
+          };
+          return map[this.testScenario];
+        },
+
+        buildCaregiverWhatsappMessage() {
+          const dose = Number(this.currentDevice.targetDoseMl).toFixed(1);
+          const patient = this.patientName || (this.lang === 'ar' ? 'المريض' : 'Patient');
+          const time = new Date().toLocaleTimeString(this.lang === 'ar' ? 'ar-SA' : 'en-US', { hour: '2-digit', minute: '2-digit' });
+          if (this.lang === 'ar') {
+            const map = {
+              dose_completed: `[تنبيه OMNIDOSE] تم إعطاء جرعة ${dose} مل للمريض (${patient}) بنجاح عبر ${this.currentDevice.name} الساعة ${time}.`,
+              missed_dose: `[تحذير OMNIDOSE] لم يتم تأكيد جرعة ${dose} مل للمريض (${patient}) على جهاز ${this.currentDevice.name} الساعة ${time}. يرجى المتابعة.`,
+              low_reservoir: `[تنبيه مخزون OMNIDOSE] مستوى المحلول انخفض إلى ${this.currentDevice.reservoirPct}% في جهاز ${this.currentDevice.name} الخاص بالمريض (${patient}).`,
+              emergency_stop: `[تنبيه طارئ OMNIDOSE] تم تفعيل الإيقاف الطارئ على جهاز ${this.currentDevice.name} الخاص بالمريض (${patient}) الساعة ${time}.`
+            };
+            return map[this.testScenario];
+          }
+          const map = {
+            dose_completed: `[OMNIDOSE Alert] ${patient} received their ${dose} mL dose via ${this.currentDevice.name} at ${time}.`,
+            missed_dose: `[OMNIDOSE Warning] ${patient} has a missed/overdue ${dose} mL dose on ${this.currentDevice.name} as of ${time}. Please check in.`,
+            low_reservoir: `[OMNIDOSE Reservoir] Solution level is down to ${this.currentDevice.reservoirPct}% on ${this.currentDevice.name} (${patient}).`,
+            emergency_stop: `[OMNIDOSE CRITICAL] Emergency Stop triggered on ${this.currentDevice.name} for ${patient} at ${time}.`
+          };
+          return map[this.testScenario];
+        },
+
+        playNotificationTone() {
+          try {
+            const AudioCtx = window.AudioContext || window.webkitAudioContext;
+            if (!AudioCtx) return;
+            const ctx = new AudioCtx();
+            const osc = ctx.createOscillator();
+            const gain = ctx.createGain();
+            osc.type = 'sine';
+            osc.frequency.setValueAtTime(880, ctx.currentTime);
+            gain.gain.setValueAtTime(0.08, ctx.currentTime);
+            gain.gain.exponentialRampToValueAtTime(0.0001, ctx.currentTime + 0.35);
+            osc.connect(gain);
+            gain.connect(ctx.destination);
+            osc.start();
+            osc.stop(ctx.currentTime + 0.35);
+          } catch (e) {}
+        },
+
+        triggerPatientBanner() {
+          const titles = {
+            en: {
+              dose_completed: 'Dose Delivered Successfully',
+              missed_dose: 'Scheduled Dose Reminder',
+              low_reservoir: 'Reservoir Refill Needed',
+              emergency_stop: 'Emergency Stop Activated'
+            },
+            ar: {
+              dose_completed: 'تم إعطاء الجرعة بنجاح',
+              missed_dose: 'تذكير بموعد الجرعة',
+              low_reservoir: 'يرجى إعادة تعبئة الخزان',
+              emergency_stop: 'تم تفعيل الإيقاف الطارئ'
+            }
+          };
+          this.patientAlert = {
+            show: true,
+            title: titles[this.lang][this.testScenario],
+            body: this.buildPatientMessage()
+          };
+          this.playNotificationTone();
+          setTimeout(() => { this.patientAlert.show = false; }, 6500);
+        },
+
+        simulatePatientAlertOnly() {
+          this.triggerPatientBanner();
+          this.logEvent('sync', { key: 'qa_patient_only', patient: this.patientName });
+          this.notify(this.lang === 'ar' ? 'تمت محاكاة إشعار المريض' : 'Patient notification simulated');
+        },
+
+        async runCaregiverWhatsappTest() {
+          const digitsOnly = (this.caregiverPhone || '').replace(/[^\d]/g, '');
+          if (digitsOnly.length < 8) {
+            this.notify(
+              this.lang === 'ar' ? 'يرجى إدخال رقم واتساب صحيح مع رمز الدولة' : 'Please enter a valid WhatsApp number with country code',
+              'warning'
+            );
+            return;
+          }
+
+          this.saveAll();
+
+          // 1. Trigger Patient-Side Screen Notification
+          this.triggerPatientBanner();
+
+          // 2. Dispatch Webhook Event to Make.com for Automated WhatsApp Cloud API
+          const caregiverMsg = this.buildCaregiverWhatsappMessage();
+          const patientMsg = this.buildPatientMessage();
+          await this.postWebhook('caregiver_whatsapp_alert', {
+            test_mode: true,
+            scenario: this.testScenario,
+            caregiver_phone_e164: `+${digitsOnly}`,
+            caregiver_phone_wa: digitsOnly,
+            patient_name: this.patientName,
+            caregiver_message: caregiverMsg,
+            patient_message: patientMsg,
+            dose_ml: Number(this.currentDevice.targetDoseMl),
+            reservoir_pct: this.currentDevice.reservoirPct
+          });
+
+          // 3. Log & Toast Feedback
+          this.logEvent('dose', { key: 'qa_whatsapp_test', phone: `+${digitsOnly}` });
+          this.notify(
+            this.lang === 'ar'
+              ? `تم إرسال تنبيه واتساب إلى +${digitsOnly} وإشعار المريض`
+              : `WhatsApp alert triggered for +${digitsOnly} & patient notified`
+          );
+
+          // 4. Open WhatsApp Web / App Directly with Pre-Filled Message
+          if (this.openWhatsappApp) {
+            const waUrl = `https://wa.me/${digitsOnly}?text=${encodeURIComponent(caregiverMsg)}`;
+            window.open(waUrl, '_blank', 'noopener,noreferrer');
           }
         },
 
