@@ -12,9 +12,11 @@
   /* Config                                                               */
   /* ------------------------------------------------------------------ */
   const CONFIG = {
-    // Next step: set this to the backend function that sends real WhatsApp
-    // messages. While empty, messages are simulated in the console.
-    whatsappEndpoint: '',
+    // Supabase project (the publishable key is designed to be public).
+    // Remove these two values to run the offline demo stored in this browser only.
+    supabaseUrl: 'https://mjpmunjqylmopxhhyjji.supabase.co',
+    supabaseKey: 'sb_publishable_uoXzKLrNnNY110reCXVyuw_9_T0A2N6',
+    functionName: 'omnidose-alerts',
     latestFirmware: '1.4.2',
     compartmentsTotal: 8,
   };
@@ -228,11 +230,151 @@
       }
       S.db = data;
     },
-    save() { store.set(KEY_DB, JSON.stringify(S.db)); },
+    save() { if (CLOUD) { if (S.user) cloudSaveSoon(); return; } store.set(KEY_DB, JSON.stringify(S.db)); },
     reset() { store.del(KEY_DB); S.db = freshDB(); db.save(); },
     myDevices() { return S.user ? S.db.devices.filter((d) => d.ownerId === S.user.id) : []; },
   };
   const curDevice = () => db.myDevices().find((d) => d.id === S.deviceId) || db.myDevices()[0] || null;
+
+
+  /* ------------------------------------------------------------------ */
+  /* Cloud (Supabase): accounts, devices, alert tests                     */
+  /* ------------------------------------------------------------------ */
+  const CLOUD = !!(window.supabase && window.supabase.createClient && CONFIG.supabaseUrl && CONFIG.supabaseKey);
+  const sb = CLOUD ? window.supabase.createClient(CONFIG.supabaseUrl, CONFIG.supabaseKey) : null;
+  const saved = { devices: {}, profile: '' };
+  const devJSON = (d) => { const c = Object.assign({}, d); delete c.test; delete c.ownerId; return JSON.stringify(c); };
+  const profJSON = (u) => JSON.stringify([u.name, u.phone, u.settings, u.lastDevice]);
+  let saveTimer = null, saveChain = Promise.resolve();
+
+  async function callFn(action, body) {
+    const { data } = await sb.auth.getSession();
+    const headers = { 'Content-Type': 'application/json', apikey: CONFIG.supabaseKey };
+    if (data && data.session) headers.Authorization = 'Bearer ' + data.session.access_token;
+    const res = await fetch(CONFIG.supabaseUrl + '/functions/v1/' + CONFIG.functionName, { method: 'POST', headers, body: JSON.stringify(Object.assign({ action }, body || {})) });
+    const out = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(out.error || out.message || ('HTTP ' + res.status));
+    return out;
+  }
+  function markSaved() {
+    saved.devices = {};
+    db.myDevices().forEach((d) => { saved.devices[d.id] = devJSON(d); });
+    saved.profile = S.user ? profJSON(S.user) : '';
+  }
+  function cloudSaveSoon() { clearTimeout(saveTimer); saveTimer = setTimeout(cloudSaveNow, 500); }
+  function cloudSaveNow() { clearTimeout(saveTimer); saveChain = saveChain.then(cloudSaveRun); return saveChain; }
+  async function cloudSaveRun() {
+    if (!S.user || !S.user.cloud) return;
+    const u = S.user; const mine = db.myDevices();
+    try {
+      const snaps = {}; mine.forEach((d) => { snaps[d.id] = devJSON(d); });
+      const ups = mine.filter((d) => saved.devices[d.id] !== snaps[d.id]);
+      const gone = Object.keys(saved.devices).filter((id) => !snaps[id]);
+      if (ups.length) {
+        const { error } = await sb.from('devices').upsert(ups.map((d) => ({ id: d.id, owner_id: u.id, serial: d.serial, data: JSON.parse(snaps[d.id]), updated_at: new Date().toISOString() })));
+        if (error) throw error;
+        ups.forEach((d) => { saved.devices[d.id] = snaps[d.id]; });
+      }
+      for (const id of gone) {
+        const { error } = await sb.from('devices').delete().eq('id', id);
+        if (error) throw error;
+        delete saved.devices[id];
+      }
+      const pj = profJSON(u);
+      if (pj !== saved.profile) {
+        const { error } = await sb.from('profiles').update({ name: L(u.name), phone: u.phone, settings: u.settings, last_device: u.lastDevice }).eq('id', u.id);
+        if (error) throw error;
+        saved.profile = pj;
+      }
+    } catch (e) { console.error(e); toast(t('tSaveFail'), 'warn'); }
+  }
+  function rowToTest(r) {
+    const p = r.payload || {};
+    return {
+      id: r.id, status: r.status === 'escalating' ? 'waiting' : r.status, fast: !!p.fast,
+      startedAt: Date.parse(r.started_at), dueAt: Date.parse(r.due_at), minutes: p.minutes || 15,
+      slotTime: p.slotTime || '00:00', meds: p.meds || [], caregiverName: r.caregiver ? r.caregiver.name : '',
+      takenAt: r.taken_at ? Date.parse(r.taken_at) : null, escalatedAt: r.escalated_at ? Date.parse(r.escalated_at) : null,
+      messages: (r.messages || []).map((m) => Object.assign({}, m, { at: Date.parse(m.at) })),
+    };
+  }
+  // Applies a fresh server row to the device; logs what changed. Returns true if the view should update.
+  function applyTestRow(dev, row) {
+    if (!row) return false;
+    const prev = dev.test; const next = rowToTest(row);
+    const same = prev && prev.id === next.id;
+    if (same) { next.tickSent = prev.tickSent; next.lastPoll = prev.lastPoll; }
+    dev.test = next;
+    if (same && prev.status === 'waiting' && next.status === 'escalated') {
+      logAct(dev, 'a_escalated', { n: next.minutes, name: next.caregiverName }, 'warn');
+      chime(); toast(t('tEscalated', { name: L(next.caregiverName) }), 'warn'); db.save();
+    }
+    if (same && prev.status === 'waiting' && next.status === 'taken') {
+      logAct(dev, 'a_taken', { name: dev.patient.name, t: next.slotTime }, 'ok');
+      if (next.messages.some((m) => m.kind === 'caregiver_taken')) logAct(dev, 'a_shared', { name: next.caregiverName }, 'wa');
+      toast(t('tTaken')); db.save();
+    }
+    return !same || prev.status !== next.status || prev.messages.length !== next.messages.length;
+  }
+  async function refreshTest(dev) {
+    const id = dev.test && dev.test.id; if (!id) return;
+    const { data, error } = await sb.from('alert_tests').select('*').eq('id', id).maybeSingle();
+    if (error || !data || !dev.test || dev.test.id !== id) return;
+    if (applyTestRow(dev, data)) safeRender();
+  }
+  function safeRender() {
+    const typing = document.activeElement && /INPUT|SELECT|TEXTAREA/.test(document.activeElement.tagName);
+    if (!S.modal && !typing) render();
+  }
+  function seedDemo(reset) {
+    return callFn('seed-demo', { reset: !!reset, devices: seedDevices(Date.now()).map((d) => JSON.parse(devJSON(d))) });
+  }
+  async function cloudLoadUser(authUser) {
+    const { data: prof, error } = await sb.from('profiles').select('*').eq('id', authUser.id).single();
+    if (error || !prof) throw error || new Error('Profile not found');
+    const u = {
+      id: prof.id, username: prof.username, name: prof.name || prof.username, email: authUser.email, phone: prof.phone || '',
+      role: prof.role || 'caregiver', lastDevice: prof.last_device, cloud: true, demo: String(prof.username).toLowerCase() === 'asim',
+      settings: Object.assign({ timeFormat: '12', sound: true, fastDemo: false }, prof.settings || {}),
+    };
+    const load = () => sb.from('devices').select('*').eq('owner_id', u.id).order('serial');
+    let { data: rows, error: e2 } = await load();
+    if (e2) throw e2;
+    if (u.demo && !rows.length) { await seedDemo(false); ({ data: rows } = await load()); rows = rows || []; }
+    S.db = { v: 2, users: [u], devices: rows.map((r) => Object.assign({}, r.data, { id: r.id, ownerId: r.owner_id, serial: r.serial, test: null })) };
+    if (rows.length) {
+      const since = new Date(Date.now() - 2 * 3600 * 1000).toISOString();
+      const { data: tests } = await sb.from('alert_tests').select('*').in('device_id', rows.map((r) => r.id)).gte('started_at', since).order('started_at', { ascending: false });
+      (tests || []).forEach((r) => { const d = S.db.devices.find((x) => x.id === r.device_id); if (d && !d.test && r.status !== 'cancelled') d.test = rowToTest(r); });
+    }
+    S.user = u; markSaved();
+    return u;
+  }
+  async function cloudLogin(id, pass) {
+    let email = id;
+    if (!id.includes('@')) {
+      const r = await sb.rpc('email_for_username', { uname: id });
+      if (r.error) throw r.error;
+      email = r.data;
+      if (!email && id.toLowerCase() === 'asim') { await seedDemo(false); email = (await sb.rpc('email_for_username', { uname: id })).data; }
+    }
+    if (!email) return null;
+    const { data, error } = await sb.auth.signInWithPassword({ email, password: pass });
+    if (error) { if (/invalid|credentials/i.test(error.message)) return null; throw error; }
+    return data.user;
+  }
+  // Re-render a form without losing what the person typed.
+  function rerenderKeep(form) {
+    const vals = {};
+    if (form) Array.from(form.elements).forEach((el) => { if (el.name && el.type !== 'checkbox' && el.type !== 'radio') vals[el.name] = el.value; });
+    render();
+    const f = form && $('form[data-form="' + form.dataset.form + '"]');
+    if (f) Object.keys(vals).forEach((k) => { const el = f.elements[k]; if (el && !el.length) el.value = vals[k]; });
+  }
+  function busyBtn(form, on) {
+    const b = form && form.querySelector('[type=submit]'); if (!b) return;
+    if (on) { b.disabled = true; b.dataset.label = b.textContent; b.textContent = t('loading'); } else { b.disabled = false; if (b.dataset.label) b.textContent = b.dataset.label; }
+  }
 
   /* ------------------------------------------------------------------ */
   /* Schedule engine                                                      */
@@ -326,82 +468,129 @@
   /* ------------------------------------------------------------------ */
   /* WhatsApp + test escalation                                           */
   /* ------------------------------------------------------------------ */
-  function sendWhatsApp(dev, msg) {
-    // msg: { to, name, text, kind }
-    const rec = Object.assign({ id: uid('msg'), at: Date.now(), state: CONFIG.whatsappEndpoint ? 'sending' : 'simulated' }, msg);
+  // Message texts are written here (in the right language) and sent by the server.
+  function testTexts(dev, slotTime, meds) {
+    const pl = dev.patient.lang || 'ar';
+    const female = dev.patient.gender === 'f';
+    const medsList = meds.length ? meds.map((m) => '• ' + L(m.name, pl) + ' ' + iso(m.strength)).join('\n') : t('yourMeds', null, pl);
+    const medsInline = meds.length ? meds.map((m) => L(m.name) + ' ' + iso(m.strength)).join(S.lang === 'ar' ? '، ' : ', ') : t('yourMeds');
+    return {
+      patient: t('waPatient', { name: L(dev.patient.name, pl), t: fmtHM(slotTime, pl), meds: medsList }, pl),
+      escalate: t(female ? 'waCaregiver_f' : 'waCaregiver_m', { patient: L(dev.patient.name), t: fmtHM(slotTime), meds: medsInline, n: dev.alerts.escalateAfter }),
+    };
+  }
+  const takenText = (dev, tst) => t(dev.patient.gender === 'f' ? 'waTaken_f' : 'waTaken_m', { patient: L(dev.patient.name), t: fmtHM(tst.slotTime), at: fmtTs(Date.now()) });
+
+  // Local (offline demo) sender: records the message without sending it.
+  function sendLocal(dev, msg) {
+    const rec = Object.assign({ id: uid('msg'), at: Date.now(), state: 'simulated' }, msg);
     dev.test.messages.push(rec);
-    if (CONFIG.whatsappEndpoint) {
-      fetch(CONFIG.whatsappEndpoint, {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ to: rec.to, text: rec.text, kind: rec.kind, deviceId: dev.id, testId: dev.test.id }),
-      }).then((r) => { rec.state = r.ok ? 'sent' : 'failed'; }).catch(() => { rec.state = 'failed'; })
-        .finally(() => { db.save(); if (S.tab === 'home') render(); });
-    }
     return rec;
   }
   function testSlot(dev, now) {
     const h = heroSlot(dev, now);
     return h ? h.slot : null;
   }
-  function startTest(dev) {
+  async function startTest(dev) {
     if (dev.test && dev.test.status === 'waiting') { toast(t('tTestRunning'), 'warn'); return; }
     const cg = dev.caregivers[0];
     if (!cg) { toast(t('noCaregiver'), 'warn'); return; }
     const now = Date.now();
     const slot = testSlot(dev, now);
     const fast = !!S.user.settings.fastDemo;
-    const unit = fast ? 1000 : MIN;
-    const pl = dev.patient.lang || 'ar';
     const slotTime = slot ? slot.time : pad(new Date(now).getHours()) + ':' + pad(new Date(now).getMinutes());
     const meds = slot ? slot.meds.map((m) => ({ name: m.name, strength: m.strength })) : [];
+    const texts = testTexts(dev, slotTime, meds);
+
+    if (CLOUD) {
+      if (S.busy) return;
+      S.busy = 'test'; render();
+      try {
+        await cloudSaveNow(); // the server reads the phone numbers from the saved device
+        const res = await callFn('start', { deviceId: dev.id, minutes: dev.alerts.escalateAfter, fast, slotTime, meds, texts });
+        dev.test = rowToTest(res.test);
+        logAct(dev, 'a_test_started', { name: dev.patient.name }, 'wa');
+        db.save(); chime();
+        const m = dev.test.messages[0];
+        if (m && m.state === 'failed') toast(t('ms_failed') + ': ' + (m.error || ''), 'warn');
+        else toast(t('tTestSent', { name: L(dev.patient.name) }));
+      } catch (e) { toast(t('tServerFail') + ' ' + e.message, 'warn'); }
+      S.busy = null; render();
+      return;
+    }
+
     dev.test = {
-      id: uid('test'), status: 'waiting', fast, startedAt: now, dueAt: now + dev.alerts.escalateAfter * unit,
-      minutes: dev.alerts.escalateAfter, slotTime, meds, messages: [],
+      id: uid('test'), status: 'waiting', fast, startedAt: now, dueAt: now + dev.alerts.escalateAfter * (fast ? 1000 : MIN),
+      minutes: dev.alerts.escalateAfter, slotTime, meds, messages: [], escalateText: texts.escalate,
     };
-    const pName = L(dev.patient.name, pl);
-    sendWhatsApp(dev, {
-      to: dev.patient.phone, name: dev.patient.name, kind: 'patient_reminder',
-      text: t('waPatient', { name: pName, t: fmtHM(slotTime, pl), meds: meds.length ? meds.map((m) => '• ' + L(m.name, pl) + ' ' + iso(m.strength)).join('\n') : t('yourMeds', null, pl) }, pl),
-    });
+    sendLocal(dev, { to: dev.patient.phone, name: dev.patient.name, kind: 'patient_reminder', text: texts.patient });
     logAct(dev, 'a_test_started', { name: dev.patient.name }, 'wa');
     db.save(); chime();
     toast(t('tTestSent', { name: L(dev.patient.name) }));
     render();
   }
-  function drawerOpened(dev) {
+  async function drawerOpened(dev) {
     const tst = dev.test; if (!tst || tst.status !== 'waiting') return;
+    const cg = dev.caregivers[0];
+    if (CLOUD) {
+      if (S.busy) return;
+      S.busy = 'drawer'; render();
+      try {
+        const res = await callFn('drawer', { testId: tst.id, text: takenText(dev, tst) });
+        applyTestRow(dev, res.test);
+      } catch (e) { toast(t('tServerFail') + ' ' + e.message, 'warn'); }
+      S.busy = null; render();
+      return;
+    }
     tst.status = 'taken'; tst.takenAt = Date.now();
     logAct(dev, 'a_taken', { name: dev.patient.name, t: tst.slotTime }, 'ok');
-    if (dev.alerts.shareTaken && dev.caregivers[0]) {
-      const cg = dev.caregivers[0];
-      sendWhatsApp(dev, {
-        to: cg.phone, name: cg.name, kind: 'caregiver_taken',
-        text: t(dev.patient.gender === 'f' ? 'waTaken_f' : 'waTaken_m', { patient: L(dev.patient.name), t: fmtHM(tst.slotTime), at: fmtTs(tst.takenAt) }),
-      });
+    if (dev.alerts.shareTaken && cg) {
+      sendLocal(dev, { to: cg.phone, name: cg.name, kind: 'caregiver_taken', text: takenText(dev, tst) });
       logAct(dev, 'a_shared', { name: cg.name }, 'wa');
     }
     db.save(); toast(t('tTaken')); render();
   }
-  function escalate(dev) {
+  async function cancelTest(dev) {
+    const tst = dev.test; if (!tst) return;
+    if (CLOUD && tst.status === 'waiting') {
+      try { await callFn('cancel', { testId: tst.id }); } catch (e) { toast(t('tServerFail') + ' ' + e.message, 'warn'); }
+    }
+    dev.test = null; logAct(dev, 'a_cancel', {}); db.save(); render();
+  }
+  function escalateLocal(dev) {
     const tst = dev.test; const cg = dev.caregivers[0];
     tst.status = 'escalated'; tst.escalatedAt = Math.max(tst.dueAt, Math.min(Date.now(), tst.dueAt + 5000));
     tst.caregiverName = cg ? cg.name : '';
     if (cg) {
-      const medsStr = tst.meds.length ? tst.meds.map((m) => L(m.name) + ' ' + iso(m.strength)).join(S.lang === 'ar' ? '، ' : ', ') : t('yourMeds');
-      sendWhatsApp(dev, {
-        to: cg.phone, name: cg.name, kind: 'caregiver_escalation',
-        text: t(dev.patient.gender === 'f' ? 'waCaregiver_f' : 'waCaregiver_m', { patient: L(dev.patient.name), t: fmtHM(tst.slotTime), meds: medsStr, n: tst.minutes }),
-      });
+      sendLocal(dev, { to: cg.phone, name: cg.name, kind: 'caregiver_escalation', text: tst.escalateText || testTexts(dev, tst.slotTime, tst.meds).escalate });
       logAct(dev, 'a_escalated', { n: tst.minutes, name: cg.name }, 'warn');
     }
     db.save(); chime();
     if (S.user && dev.ownerId === S.user.id) toast(t('tEscalated', { name: L(tst.caregiverName) }), 'warn');
   }
+  // Called every second. Returns true when something changed and the page should redraw.
   function checkTests() {
     if (!S.db) return false;
     const now = Date.now(); let changed = false;
-    S.db.devices.forEach((d) => { if (d.test && d.test.status === 'waiting' && now >= d.test.dueAt) { escalate(d); changed = true; } });
-    return changed;
+    if (!CLOUD) {
+      S.db.devices.forEach((d) => { if (d.test && d.test.status === 'waiting' && now >= d.test.dueAt) { escalateLocal(d); changed = true; } });
+      return changed;
+    }
+    if (!S.user) return false;
+    db.myDevices().forEach((d) => {
+      const tst = d.test;
+      if (!tst || tst.status !== 'waiting' || tst.syncing) return;
+      // Time is up: ask the server to escalate now (the minute job is the backup when no page is open).
+      if (now >= tst.dueAt && !tst.tickSent) {
+        tst.tickSent = true; tst.syncing = true;
+        callFn('tick').catch(() => {}).then(() => refreshTest(d)).finally(() => { tst.syncing = false; });
+      } else if (now - (tst.lastPoll || 0) > 5000) {
+        // Poll so a phone and a laptop see the same state.
+        tst.lastPoll = now; tst.syncing = true;
+        refreshTest(d).finally(() => { tst.syncing = false; });
+      }
+    });
+    return false;
   }
 
   /* ------------------------------------------------------------------ */
@@ -427,7 +616,7 @@
       '<button class="btn btn-primary btn-block" type="submit">' + esc(t('signIn')) + '</button>' +
       '<div class="demo-box"><span>' + esc(t('demoBox')) + ' <b class="ltr">Asim</b> / <b class="ltr">123456</b></span><button type="button" class="btn btn-soft btn-sm" data-act="demoFill">' + esc(t('demoFill')) + '</button></div>' +
       '<p class="auth-switch">' + esc(t('noAccount')) + '<button type="button" data-act="authView" data-v="register">' + esc(t('createAccount')) + '</button></p>' +
-      '<p class="fine">' + ic('shield', 'ic-sm') + esc(t('authNote')) + '</p>' +
+      '<p class="fine">' + ic('shield', 'ic-sm') + esc(t(CLOUD ? 'authNoteCloud' : 'authNote')) + '</p>' +
       '</form></main></div>';
   }
   function viewRegister() {
@@ -443,7 +632,7 @@
       '<label class="check"><input type="checkbox" name="agree" value="1"><span>' + esc(t('agree')) + '</span></label>' +
       '<button class="btn btn-primary btn-block" type="submit">' + esc(t('createAccount')) + '</button>' +
       '<p class="auth-switch">' + esc(t('haveAccount')) + '<button type="button" data-act="authView" data-v="login">' + esc(t('signIn')) + '</button></p>' +
-      '<p class="fine">' + ic('shield', 'ic-sm') + esc(t('authNote')) + '</p>' +
+      '<p class="fine">' + ic('shield', 'ic-sm') + esc(t(CLOUD ? 'authNoteCloud' : 'authNote')) + '</p>' +
       '</form></main></div>';
   }
 
@@ -562,7 +751,7 @@
       body = '<p class="card-sub">' + esc(t('testDesc', { patient: L(dev.patient.name), n: num(dev.alerts.escalateAfter), caregiver: cgName })) + '</p>' +
         (fast ? '<div class="note" style="margin-bottom:12px">' + ic('info', 'ic-sm') + esc(t('fastOn')) + '</div>' : '') +
         (usesPlaceholder ? '<div class="note warn" style="margin-bottom:12px">' + ic('phone', 'ic-sm') + esc(t('placeholderPhone')) + '</div>' : '') +
-        '<button class="btn btn-wa btn-block" data-act="testStart">' + ic('chat', 'ic-sm') + esc(t('testStart')) + '</button>';
+        '<button class="btn btn-wa btn-block" data-act="testStart"' + (S.busy ? ' disabled' : '') + '>' + ic('chat', 'ic-sm') + esc(S.busy === 'test' ? t('loading') : t('testStart')) + '</button>';
     } else {
       const waiting = tst.status === 'waiting', taken = tst.status === 'taken', esc8 = tst.status === 'escalated';
       const unitMs = tst.fast ? 1000 : MIN;
@@ -574,12 +763,12 @@
         (taken ? '<small>' + esc(t('takenAt', { t: fmtTs(tst.takenAt) })) + '</small>' : '') +
         (esc8 ? '<small>' + esc(t('escalatedAt', { name: L(tst.caregiverName), t: fmtTs(tst.escalatedAt) })) + '</small>' : '') + '</div></div>';
       const btns = waiting
-        ? '<button class="btn btn-primary" data-act="testDrawer">' + ic('drawer', 'ic-sm') + esc(t('testDrawer')) + '</button><button class="btn btn-ghost" data-act="testCancel">' + esc(t('testCancel')) + '</button>'
+        ? '<button class="btn btn-primary" data-act="testDrawer"' + (S.busy ? ' disabled' : '') + '>' + ic('drawer', 'ic-sm') + esc(t('testDrawer')) + '</button><button class="btn btn-ghost" data-act="testCancel">' + esc(t('testCancel')) + '</button>'
         : '<button class="btn btn-wa" data-act="testStart">' + ic('refresh', 'ic-sm') + esc(t('testAgain')) + '</button><button class="btn btn-ghost" data-act="testClear">' + esc(t('close')) + '</button>';
       const msgs = tst.messages.map((m) => '<div class="wa-msg"><div class="wa-to">' + ic('chat', 'ic-sm') + esc(t('toLabel', { name: L(m.name) })) + ' · <span class="ltr">' + esc(m.to) + '</span></div>' +
-        '<div class="wa-bubble" dir="auto">' + esc(m.text) + '</div><div class="wa-meta"><span>' + esc(t('ms_' + m.state)) + '</span><span>' + esc(fmtTs(m.at)) + '</span></div></div>').join('');
+        '<div class="wa-bubble" dir="auto">' + esc(m.text) + '</div><div class="wa-meta"><span>' + esc(t('ms_' + m.state)) + (m.error ? ' — ' + esc(m.error) : '') + '</span><span>' + esc(fmtTs(m.at)) + '</span></div></div>').join('');
       body = '<div class="steps">' + steps + '</div><div class="btn-row">' + btns + '</div>' +
-        (waiting && !tst.fast && unitMs === MIN ? '<div class="note" style="margin-top:12px">' + ic('info', 'ic-sm') + esc(t('keepOpen')) + '</div>' : '') +
+        (waiting && !CLOUD && !tst.fast && unitMs === MIN ? '<div class="note" style="margin-top:12px">' + ic('info', 'ic-sm') + esc(t('keepOpen')) + '</div>' : '') +
         '<h3 style="font-size:14px;margin-top:16px">' + esc(t('waPreview')) + '</h3><div class="wa-list">' + msgs + '</div>';
     }
     return '<section class="card test-card o2"><div class="card-h"><h2>' + ic('flask') + esc(t('testTitle')) + '</h2><span class="badge wa">' + esc(t('testBadge')) + '</span></div>' + body + '</section>';
@@ -677,7 +866,7 @@
     const u = S.user; const st = u.settings; const devs = db.myDevices(); const cur = curDevice();
     const profile = '<section class="card"><div class="prof"><span class="avatar lg">' + esc(initials(L(u.name, 'en'))) + '</span><div><b>' + esc(L(u.name)) + '</b><small><span class="ltr">@' + esc(u.username) + '</span> · ' + esc(t(u.role === 'patient' ? 'rolePatient' : 'roleCaregiver')) + '</small></div></div>' +
       '<form class="form-stack" data-form="profile"><label class="field"><span>' + esc(t('fullName')) + '</span><input class="input" name="name" value="' + esc(L(u.name)) + '" required></label>' +
-      '<div class="grid-2"><label class="field"><span>' + esc(t('email')) + '</span><input class="input mono" type="email" name="email" value="' + esc(u.email) + '" required></label>' +
+      '<div class="grid-2"><label class="field"><span>' + esc(t('email')) + '</span><input class="input mono" type="email" name="email" value="' + esc(u.email) + '"' + (CLOUD ? ' readonly' : '') + ' required></label>' +
       '<label class="field"><span>' + esc(t('phoneWa')) + '</span><input class="input" type="tel" name="phone" value="' + esc(u.phone) + '" required></label></div>' +
       '<div><button class="btn btn-primary" type="submit">' + esc(t('save')) + '</button></div></form></section>';
 
@@ -696,8 +885,8 @@
         (cur && cur.id === d.id ? '<span class="badge mint">' + esc(t('active')) + '</span>' : '<button class="btn btn-ghost btn-sm" data-act="switchDev" data-id="' + d.id + '" data-go="home">' + esc(t('open')) + '</button>') + '</div>').join('')
         : '<p class="empty">' + esc(t('noDevice')) + '</p>') + '</section>';
 
-    const sec = '<section class="card"><div class="card-h"><h2>' + ic('shield') + esc(t('security')) + '</h2></div><div class="note" style="margin-bottom:14px">' + ic('info', 'ic-sm') + esc(t('demoNote')) + '</div>' +
-      '<div class="danger-zone"><button class="btn btn-ghost" data-act="signOut">' + ic('logout', 'ic-sm') + esc(t('signOut')) + '</button><button class="btn btn-danger" data-act="resetDemo">' + ic('refresh', 'ic-sm') + esc(t('resetDemo')) + '</button></div></section>';
+    const sec = '<section class="card"><div class="card-h"><h2>' + ic('shield') + esc(t('security')) + '</h2></div><div class="note" style="margin-bottom:14px">' + ic('info', 'ic-sm') + esc(t(CLOUD ? 'cloudNote' : 'demoNote')) + '</div>' +
+      '<div class="danger-zone"><button class="btn btn-ghost" data-act="signOut">' + ic('logout', 'ic-sm') + esc(t('signOut')) + '</button>' + (!CLOUD || S.user.demo ? '<button class="btn btn-danger" data-act="resetDemo">' + ic('refresh', 'ic-sm') + esc(t('resetDemo')) + '</button>' : '') + '</div></section>';
 
     return '<div class="page-head"><div><h1>' + esc(t('accountH')) + '</h1><p>' + esc(t('accountSub')) + '</p></div></div>' +
       '<div class="cols"><div>' + profile + pass + '</div><div>' + settings + mydev + sec + '</div></div>';
@@ -751,7 +940,8 @@
     html.lang = S.lang; html.dir = S.lang === 'ar' ? 'rtl' : 'ltr';
     document.title = (S.lang === 'ar' ? 'أومنيدوس' : 'OmniDose') + ' · ' + t('tagline');
     const focusName = document.activeElement && document.activeElement.name;
-    $('#app').innerHTML = S.user ? viewShell() : S.authView === 'register' ? viewRegister() : viewLogin();
+    $('#app').innerHTML = S.booting ? '<div style="min-height:100vh;display:grid;place-items:center"><div style="display:grid;gap:14px;justify-items:center;color:var(--muted)">' + brand(40) + esc(t('loading')) + '</div></div>'
+      : S.user ? viewShell() : S.authView === 'register' ? viewRegister() : viewLogin();
     if (S.modal) {
       const f = (focusName && $('.modal [name="' + focusName + '"]')) || $('.modal input, .modal select');
       if (f) f.focus();
@@ -782,14 +972,24 @@
   const cleanPhone = (p) => String(p).replace(/[\s-]/g, '');
 
   const FORMS = {
-    login(fd) {
+    async login(fd, form) {
       const id = String(fd.get('login') || '').trim().toLowerCase();
       const pass = String(fd.get('pass') || '');
+      if (CLOUD) {
+        if (!id || !pass) { S.authError = t('errRequired'); rerenderKeep(form); return; }
+        busyBtn(form, true);
+        try {
+          const au = await cloudLogin(id, pass);
+          if (!au) { S.authError = t('errLogin'); rerenderKeep(form); return; }
+          signIn(await cloudLoadUser(au), true);
+        } catch (e) { console.error(e); S.authError = t('tServerFail') + ' ' + (e.message || e); rerenderKeep(form); }
+        return;
+      }
       const u = S.db.users.find((x) => x.username.toLowerCase() === id || x.email.toLowerCase() === id);
       if (!u || u.pass !== hash(pass)) { S.authError = t('errLogin'); render(); return; }
       signIn(u, true);
     },
-    register(fd) {
+    async register(fd, form) {
       const v = (k) => String(fd.get(k) || '').trim();
       const name = v('name'), username = v('username'), email = v('email').toLowerCase(), phone = cleanPhone(v('phone')), pass = String(fd.get('pass') || ''), pass2 = String(fd.get('pass2') || '');
       let err = '';
@@ -797,9 +997,22 @@
       else if (!validPhone(phone)) err = t('errPhone');
       else if (pass.length < 6) err = t('errPassShort');
       else if (pass !== pass2) err = t('errPassMatch');
-      else if (S.db.users.some((u) => u.username.toLowerCase() === username.toLowerCase() || u.email.toLowerCase() === email)) err = t('errUserTaken');
+      else if (!/^[A-Za-z0-9_.\u0600-\u06FF-]{3,30}$/.test(username)) err = t('errUsername');
+      else if (!CLOUD && S.db.users.some((u) => u.username.toLowerCase() === username.toLowerCase() || u.email.toLowerCase() === email)) err = t('errUserTaken');
       else if (!fd.get('agree')) err = t('errAgree');
-      if (err) { S.authError = err; render(); return; }
+      if (err) { S.authError = err; rerenderKeep(form); return; }
+      if (CLOUD) {
+        busyBtn(form, true);
+        try {
+          const taken = await sb.rpc('email_for_username', { uname: username });
+          if (taken.data) { S.authError = t('errUserTaken'); rerenderKeep(form); return; }
+          const { data, error } = await sb.auth.signUp({ email, password: pass, options: { data: { username, name, phone, role: v('role') || 'caregiver' } } });
+          if (error) { S.authError = /registered|exists|duplicate|database/i.test(error.message) ? t('errUserTaken') : error.message; rerenderKeep(form); return; }
+          if (!data.session) { S.authError = t('errConfirmEmail'); rerenderKeep(form); return; }
+          signIn(await cloudLoadUser(data.user), true);
+        } catch (e) { console.error(e); S.authError = t('tServerFail') + ' ' + (e.message || e); rerenderKeep(form); }
+        return;
+      }
       const u = { id: uid('u'), username, name, email, phone, role: v('role') || 'caregiver', pass: hash(pass), settings: { timeFormat: '12', sound: true, fastDemo: false }, lastDevice: null };
       S.db.users.push(u); db.save(); signIn(u, true);
     },
@@ -826,34 +1039,34 @@
       Object.assign(dev.ramadan, { mode: fd.get('mode') || 'off', suhoor: fd.get('suhoor') || dev.ramadan.suhoor, iftar: fd.get('iftar') || dev.ramadan.iftar });
       logAct(dev, 'a_saved', { what: 'w_ramadan' }); db.save(); toast(t('tSaved')); render();
     },
-    med(fd) {
+    med(fd, form) {
       const dev = curDevice();
       const name = String(fd.get('name') || '').trim();
       const times = fd.getAll('time').filter(Boolean).filter((v, i, a) => a.indexOf(v) === i);
       const days = fd.getAll('day').map(Number);
-      if (!name || !times.length || !days.length) { S.modalError = t('errRequired'); render(); return; }
+      if (!name || !times.length || !days.length) { S.modalError = t('errRequired'); rerenderKeep(form); return; }
       const data = { name, strength: String(fd.get('strength') || '').trim(), pills: Number(fd.get('pills')) || 1, times, days, instr: fd.get('instr') || 'none' };
       if (S.modal.id) Object.assign(dev.meds.find((m) => m.id === S.modal.id), data);
       else dev.meds.push(Object.assign({ id: uid('m') }, data));
       logAct(dev, 'a_saved', { what: 'w_schedule' }); db.save(); closeModal(); toast(t('tSaved'));
     },
-    cg(fd) {
+    cg(fd, form) {
       const dev = curDevice();
       const name = String(fd.get('name') || '').trim(); const phone = cleanPhone(fd.get('phone'));
-      if (!name) { S.modalError = t('errRequired'); render(); return; }
-      if (!validPhone(phone)) { S.modalError = t('errPhone'); render(); return; }
+      if (!name) { S.modalError = t('errRequired'); rerenderKeep(form); return; }
+      if (!validPhone(phone)) { S.modalError = t('errPhone'); rerenderKeep(form); return; }
       const data = { name, relation: fd.get('relation'), phone };
       if (S.modal.id) Object.assign(dev.caregivers.find((c) => c.id === S.modal.id), data);
       else dev.caregivers.push(Object.assign({ id: uid('cg') }, data));
       logAct(dev, 'a_saved', { what: 'w_caregivers' }); db.save(); closeModal(); toast(t('tSaved'));
     },
-    pair(fd) {
+    async pair(fd, form) {
       const serial = String(fd.get('serial') || '').trim().toUpperCase();
       const name = String(fd.get('name') || '').trim(), patient = String(fd.get('patient') || '').trim(), phone = cleanPhone(fd.get('phone') || '');
-      if (!/^OD-[A-Z0-9]{4}-[A-Z0-9]{4}$/.test(serial)) { S.modalError = t('errSerial'); render(); return; }
-      if (S.db.devices.some((d) => d.serial === serial)) { S.modalError = t('errSerialTaken'); render(); return; }
-      if (!name || !patient) { S.modalError = t('errRequired'); render(); return; }
-      if (!validPhone(phone)) { S.modalError = t('errPhone'); render(); return; }
+      if (!/^OD-[A-Z0-9]{4}-[A-Z0-9]{4}$/.test(serial)) { S.modalError = t('errSerial'); rerenderKeep(form); return; }
+      if (S.db.devices.some((d) => d.serial === serial)) { S.modalError = t('errSerialTaken'); rerenderKeep(form); return; }
+      if (!name || !patient) { S.modalError = t('errRequired'); rerenderKeep(form); return; }
+      if (!validPhone(phone)) { S.modalError = t('errPhone'); rerenderKeep(form); return; }
       const u = S.user;
       const dev = {
         id: uid('dev'), ownerId: u.id, demo: false, serial, name, firmware: CONFIG.latestFirmware, battery: 100, wifi: { ssid: '', signal: -55 }, cellular: true,
@@ -863,21 +1076,35 @@
         meds: [], alerts: { escalateAfter: 15, notifyPatient: true, shareTaken: true, voice: 'standard', voiceOf: '', volume: 70, light: true, quiet: false, quietFrom: '23:00', quietTo: '06:00' },
         ramadan: { mode: 'auto', suhoor: '04:30', iftar: '17:55' }, log: {}, activity: [], test: null,
       };
+      if (CLOUD) {
+        busyBtn(form, true);
+        const { error } = await sb.from('devices').insert({ id: dev.id, owner_id: u.id, serial, data: JSON.parse(devJSON(dev)) });
+        if (error) { S.modalError = error.code === '23505' ? t('errSerialTaken') : error.message; rerenderKeep(form); return; }
+        saved.devices[dev.id] = devJSON(dev);
+      }
       S.db.devices.push(dev); S.deviceId = dev.id; u.lastDevice = dev.id; db.save();
       S.modal = null; S.modalError = ''; S.tab = 'device'; render(); toast(t('tDeviceAdded'));
     },
     profile(fd) {
       const u = S.user; const phone = cleanPhone(fd.get('phone'));
       if (!validPhone(phone)) { toast(t('errPhone'), 'warn'); return; }
-      u.name = String(fd.get('name')).trim() || L(u.name); u.email = String(fd.get('email')).trim().toLowerCase() || u.email; u.phone = phone;
+      u.name = String(fd.get('name')).trim() || L(u.name); if (!CLOUD) u.email = String(fd.get('email')).trim().toLowerCase() || u.email; u.phone = phone;
       db.save(); toast(t('tSaved')); render();
     },
-    password(fd) {
+    async password(fd, form) {
       const u = S.user;
       const cur = String(fd.get('cur') || ''), p1 = String(fd.get('pass') || ''), p2 = String(fd.get('pass2') || '');
-      if (u.pass !== hash(cur)) { toast(t('errCurrent'), 'warn'); return; }
       if (p1.length < 6) { toast(t('errPassShort'), 'warn'); return; }
       if (p1 !== p2) { toast(t('errPassMatch'), 'warn'); return; }
+      if (CLOUD) {
+        busyBtn(form, true);
+        const check = await sb.auth.signInWithPassword({ email: u.email, password: cur });
+        if (check.error) { busyBtn(form, false); toast(t('errCurrent'), 'warn'); return; }
+        const { error } = await sb.auth.updateUser({ password: p1 });
+        if (error) { busyBtn(form, false); toast(error.message, 'warn'); return; }
+        toast(t('tPass')); render(); return;
+      }
+      if (u.pass !== hash(cur)) { toast(t('errCurrent'), 'warn'); return; }
       u.pass = hash(p1); db.save(); toast(t('tPass')); render();
     },
   };
@@ -889,7 +1116,7 @@
     lang() { setLang(S.lang === 'ar' ? 'en' : 'ar'); },
     setLang(el) { setLang(el.dataset.v); },
     authView(el) { S.authView = el.dataset.v; S.authError = ''; render(); },
-    demoFill() { const f = $('form[data-form="login"]'); f.elements.login.value = 'Asim'; f.elements.pass.value = '123456'; f.requestSubmit ? f.requestSubmit() : FORMS.login(new FormData(f)); },
+    demoFill() { const f = $('form[data-form="login"]'); f.elements.login.value = 'Asim'; f.elements.pass.value = '123456'; f.requestSubmit ? f.requestSubmit() : FORMS.login(new FormData(f), f); },
     peek(el) { const i = el.parentElement.querySelector('input'); i.type = i.type === 'password' ? 'text' : 'password'; },
     tab(el) { S.tab = el.dataset.tab; S.menuOpen = false; render(); window.scrollTo(0, 0); },
     menu() { S.menuOpen = !S.menuOpen; render(); },
@@ -910,7 +1137,7 @@
     setTime(el) { S.user.settings.timeFormat = el.dataset.v; db.save(); render(); },
     testStart() { startTest(curDevice()); },
     testDrawer() { drawerOpened(curDevice()); },
-    testCancel() { const d = curDevice(); d.test = null; logAct(d, 'a_cancel', {}); db.save(); render(); },
+    testCancel() { cancelTest(curDevice()); },
     testClear() { const d = curDevice(); d.test = null; db.save(); render(); },
     restart() {
       const d = curDevice(); d.state = 'restarting'; db.save(); render(); toast(t('tRestart'));
@@ -923,8 +1150,17 @@
       const next = db.myDevices()[0]; S.deviceId = next ? next.id : null; S.user.lastDevice = S.deviceId; S.tab = 'home';
       db.save(); render(); toast(t('tRemoved'));
     },
-    signOut() { store.del(KEY_SESSION); S.user = null; S.authView = 'login'; S.tab = 'home'; render(); toast(t('tSignedOut')); },
-    resetDemo(el) { if (!el.dataset.ok) return ask('confirmReset', 'resetDemo'); S.modal = null; db.reset(); store.del(KEY_SESSION); S.user = null; S.authView = 'login'; render(); },
+    signOut() { if (CLOUD) { sb.auth.signOut(); S.db.devices = []; } store.del(KEY_SESSION); S.user = null; S.authView = 'login'; S.tab = 'home'; render(); toast(t('tSignedOut')); },
+    async resetDemo(el) {
+      if (!el.dataset.ok) return ask('confirmReset', 'resetDemo');
+      S.modal = null;
+      if (CLOUD) {
+        render();
+        try { await seedDemo(true); const { data } = await sb.auth.getUser(); signIn(await cloudLoadUser(data.user), false); toast(t('tSaved')); }
+        catch (e) { toast(t('tServerFail') + ' ' + e.message, 'warn'); }
+        return;
+      }
+      db.reset(); store.del(KEY_SESSION); S.user = null; S.authView = 'login'; render(); },
   };
   function setLang(l) { S.lang = l === 'en' ? 'en' : 'ar'; store.set(KEY_LANG, S.lang); render(); }
 
@@ -953,18 +1189,30 @@
   document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') { if (S.modal) closeModal(); else if (S.menuOpen) { S.menuOpen = false; render(); } }
   });
-  window.addEventListener('storage', (e) => { if (e.key === KEY_DB) { db.load(); if (S.user) S.user = S.db.users.find((u) => u.id === S.user.id) || null; render(); } });
+  window.addEventListener('storage', (e) => { if (!CLOUD && e.key === KEY_DB) { db.load(); if (S.user) S.user = S.db.users.find((u) => u.id === S.user.id) || null; render(); } });
 
   /* ------------------------------------------------------------------ */
   /* Boot                                                                 */
   /* ------------------------------------------------------------------ */
-  db.load(); db.save();
-  const sid = store.get(KEY_SESSION);
-  const su = sid && S.db.users.find((u) => u.id === sid);
-  checkTests();
-  if (su) signIn(su, false); else render();
+  if (CLOUD) {
+    S.db = { v: 2, users: [], devices: [] };
+    S.booting = true; render();
+    sb.auth.getSession().then(async ({ data }) => {
+      if (data && data.session) {
+        try { const u = await cloudLoadUser(data.session.user); S.booting = false; signIn(u, false); return; }
+        catch (e) { console.error(e); }
+      }
+      S.booting = false; render();
+    }).catch(() => { S.booting = false; render(); });
+  } else {
+    db.load(); db.save();
+    const sid = store.get(KEY_SESSION);
+    const su = sid && S.db.users.find((u) => u.id === sid);
+    checkTests();
+    if (su) signIn(su, false); else render();
+  }
   setInterval(tick, 1000);
 
   // Exposed for debugging in the browser console.
-  window.OmniDose = { S, db, CONFIG };
+  window.OmniDose = { S, db, CONFIG, cloud: CLOUD };
 })();

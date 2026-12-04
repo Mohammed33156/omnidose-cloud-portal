@@ -14,12 +14,21 @@ There are also login and registration pages, and a device switcher at the top of
 - **Dad's OmniDose** (Abdulaziz): 3 doses a day, Ramadan mode set to automatic, uses a family voice.
 - **Mom's OmniDose** (Noura): a weekly vitamin D dose, quiet hours, and only 2 compartments loaded, so it shows a refill warning.
 
-## Current limits (demo build)
-- Accounts and settings are saved in the browser's `localStorage`. All saving goes through the `db` helpers in `assets/app.js`, so it can later be moved to a cloud backend.
-- WhatsApp messages are **simulated** until `CONFIG.whatsappEndpoint` in `assets/app.js` is set to a backend function. The app sends that function `{ to, text, kind, deviceId, testId }`.
-- The escalation timer runs in the open browser tab. A server-side timer will come with the backend.
+## Backend (Supabase + WhatsApp)
+- **Accounts, devices and settings** are stored in Supabase: tables `profiles`, `devices` and `alert_tests`, with row-level security so each user sees only their own data. People can log in with a username or an email.
+- **WhatsApp:** the `omnidose-alerts` edge function sends messages through the Meta WhatsApp Cloud API. The access token lives only in Supabase secrets.
+- **Escalation:** a `pg_cron` job calls the function every minute and messages the first caregiver once a test's time is up, even if no browser is open. The open app also triggers it right on time.
+- **Without Supabase:** if the Supabase library can't load, the console falls back to the offline demo stored in the browser.
+
+### One-time setup
+1. In the SQL Editor, run `supabase/schema.sql`.
+2. In Authentication → Sign In / Providers → Email, turn off **Confirm email** (for testing).
+3. In Edge Functions, create `omnidose-alerts`, paste in `supabase/functions/omnidose-alerts/index.ts`, deploy it, then turn off **Verify JWT**.
+4. In Edge Functions → Secrets, add `WHATSAPP_TOKEN`, `WHATSAPP_PHONE_NUMBER_ID`, `CRON_SECRET` and `DEMO_PHONE`.
+5. In the SQL Editor, run `supabase/cron.sql`, with your `CRON_SECRET` value pasted in.
+6. From each phone that should receive messages, send "Hi" to the WhatsApp test number. This opens WhatsApp's 24-hour window for free-form messages. Alternatively, set `WHATSAPP_TEMPLATE` to an approved template that has one variable.
 
 ## Files
-`index.html` · `assets/app.js` (app logic) · `assets/i18n.js` (all text, AR + EN) · `assets/app.css` (styles) · `assets/omnidose-device.jpg` (device image)
+`index.html` · `supabase/` (database, cron, edge function) · `assets/app.js` (app logic) · `assets/i18n.js` (all text, AR + EN) · `assets/app.css` (styles) · `assets/omnidose-device.jpg` (device image)
 
 No build step: GitHub Pages serves the files as they are.
