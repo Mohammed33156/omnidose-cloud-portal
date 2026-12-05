@@ -314,7 +314,8 @@
       if (next.messages.some((m) => m.kind === 'caregiver_taken')) logAct(dev, 'a_shared', { name: next.caregiverName }, 'wa');
       toast(t('tTaken')); db.save();
     }
-    return !same || prev.status !== next.status || prev.messages.length !== next.messages.length;
+    const sig = (x) => x.status + '|' + x.messages.map((m) => m.state + (m.delivery || '')).join(',');
+    return !same || sig(prev) !== sig(next);
   }
   async function refreshTest(dev) {
     const id = dev.test && dev.test.id; if (!id) return;
@@ -579,9 +580,10 @@
     if (!S.user) return false;
     db.myDevices().forEach((d) => {
       const tst = d.test;
-      if (!tst || tst.status !== 'waiting' || tst.syncing) return;
+      // Keep polling while waiting, and for 3 minutes after, to pick up delivery statuses.
+      if (!tst || tst.syncing || (tst.status !== 'waiting' && now - tst.startedAt > 180000 && now - (tst.takenAt || tst.escalatedAt || 0) > 180000)) return;
       // Time is up: ask the server to escalate now (the minute job is the backup when no page is open).
-      if (now >= tst.dueAt && !tst.tickSent) {
+      if (tst.status === 'waiting' && now >= tst.dueAt && !tst.tickSent) {
         tst.tickSent = true; tst.syncing = true;
         callFn('tick').catch(() => {}).then(() => refreshTest(d)).finally(() => { tst.syncing = false; });
       } else if (now - (tst.lastPoll || 0) > 5000) {
@@ -766,12 +768,19 @@
         ? '<button class="btn btn-primary" data-act="testDrawer"' + (S.busy ? ' disabled' : '') + '>' + ic('drawer', 'ic-sm') + esc(t('testDrawer')) + '</button><button class="btn btn-ghost" data-act="testCancel">' + esc(t('testCancel')) + '</button>'
         : '<button class="btn btn-wa" data-act="testStart">' + ic('refresh', 'ic-sm') + esc(t('testAgain')) + '</button><button class="btn btn-ghost" data-act="testClear">' + esc(t('close')) + '</button>';
       const msgs = tst.messages.map((m) => '<div class="wa-msg"><div class="wa-to">' + ic('chat', 'ic-sm') + esc(t('toLabel', { name: L(m.name) })) + ' · <span class="ltr">' + esc(m.to) + '</span></div>' +
-        '<div class="wa-bubble" dir="auto">' + esc(m.text) + '</div><div class="wa-meta"><span>' + esc(t('ms_' + m.state)) + (m.error ? ' — ' + esc(m.error) : '') + '</span><span>' + esc(fmtTs(m.at)) + '</span></div></div>').join('');
+        '<div class="wa-bubble" dir="auto">' + esc(m.text) + '</div><div class="wa-meta"><span>' + esc(msgStatus(m)) + '</span><span>' + esc(fmtTs(m.at)) + '</span></div></div>').join('');
       body = '<div class="steps">' + steps + '</div><div class="btn-row">' + btns + '</div>' +
         (waiting && !CLOUD && !tst.fast && unitMs === MIN ? '<div class="note" style="margin-top:12px">' + ic('info', 'ic-sm') + esc(t('keepOpen')) + '</div>' : '') +
         '<h3 style="font-size:14px;margin-top:16px">' + esc(t('waPreview')) + '</h3><div class="wa-list">' + msgs + '</div>';
     }
     return '<section class="card test-card o2"><div class="card-h"><h2>' + ic('flask') + esc(t('testTitle')) + '</h2><span class="badge wa">' + esc(t('testBadge')) + '</span></div>' + body + '</section>';
+  }
+  // Delivery status from Meta's webhook wins over "accepted by Meta".
+  function msgStatus(m) {
+    if (m.delivery === 'failed') return t('ms_undelivered') + (m.deliveryError ? ' — ' + m.deliveryError : '');
+    if (m.delivery === 'read') return t('ms_read');
+    if (m.delivery === 'delivered') return t('ms_delivered');
+    return t('ms_' + m.state) + (m.error ? ' — ' + m.error : '');
   }
   const ACT_ICON = { ok: ['ok', 'check'], warn: ['warn', 'alert'], wa: ['wa', 'chat'], '': ['', 'info'] };
   function activityCard(dev) {

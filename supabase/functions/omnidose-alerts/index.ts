@@ -16,6 +16,9 @@
 //   drawer     the drawer was opened: stop the timer (and tell the family, if enabled)
 //   cancel     stop a running test
 //   tick       escalate every test whose time is up (called by the minute job and by the app)
+//
+// Meta webhook (same URL): GET verifies the subscription; POST delivers message statuses
+// (sent / delivered / read / failed + Meta's error), saved to wa_status and shown in the app.
 
 import { createClient } from 'npm:@supabase/supabase-js@2.45.4';
 
@@ -27,6 +30,8 @@ const CRON_SECRET = Deno.env.get('CRON_SECRET') ?? '';
 const DEMO_PHONE = Deno.env.get('DEMO_PHONE') ?? '';
 const WA_TEMPLATE = Deno.env.get('WHATSAPP_TEMPLATE') ?? '';
 const WA_TEMPLATE_LANG = Deno.env.get('WHATSAPP_TEMPLATE_LANG') ?? 'ar';
+// Token you type into Meta → WhatsApp → Configuration → Webhook ("Verify token").
+const WA_VERIFY_TOKEN = Deno.env.get('WHATSAPP_VERIFY_TOKEN') || CRON_SECRET;
 const GRAPH = 'https://graph.facebook.com/v21.0';
 
 const DEMO_EMAIL = 'asim@omnidose.demo';
@@ -244,10 +249,48 @@ async function tick(userId: string | null) {
   return json({ escalated: done.length, tests: userId ? done : undefined });
 }
 
+// ---------------------------------------------------------------- Meta webhook (delivery status)
+
+async function metaStatuses(body: Json) {
+  for (const entry of body.entry ?? []) {
+    for (const change of entry.changes ?? []) {
+      for (const st of change.value?.statuses ?? []) {
+        const err = (st.errors ?? [])[0] ?? null;
+        const error = err ? [err.code, err.error_data?.details || err.message || err.title].filter(Boolean).join(': ') : null;
+        await admin.from('wa_status').upsert({
+          id: st.id, status: st.status, recipient: st.recipient_id, error, raw: st, updated_at: new Date().toISOString(),
+        });
+        // Attach the status to the matching message in an alert test, if any.
+        const { data: rows } = await admin.from('alert_tests').select('id, messages').contains('messages', [{ waId: st.id }]).limit(1);
+        const row = rows?.[0];
+        if (row) {
+          const rank: Record<string, number> = { sent: 1, delivered: 2, read: 3, failed: 4 };
+          const messages = (row.messages as Json[]).map((m) => {
+            if (m.waId !== st.id) return m;
+            if ((rank[m.delivery] ?? 0) > (rank[st.status] ?? 0) && st.status !== 'failed') return m;
+            return { ...m, delivery: st.status, deliveryError: error };
+          });
+          await admin.from('alert_tests').update({ messages }).eq('id', row.id);
+        }
+      }
+    }
+  }
+  return new Response('ok', { headers: cors });
+}
+
 // ---------------------------------------------------------------- router
 
 Deno.serve(async (req) => {
   if (req.method === 'OPTIONS') return new Response('ok', { headers: cors });
+
+  // Meta webhook verification handshake.
+  if (req.method === 'GET') {
+    const q = new URL(req.url).searchParams;
+    if (q.get('hub.mode') === 'subscribe' && WA_VERIFY_TOKEN && q.get('hub.verify_token') === WA_VERIFY_TOKEN) {
+      return new Response(q.get('hub.challenge') ?? '', { status: 200 });
+    }
+    return new Response('Forbidden', { status: 403 });
+  }
   if (req.method !== 'POST') return json({ error: 'Use POST' }, 405);
 
   let body: Json = {};
@@ -255,6 +298,8 @@ Deno.serve(async (req) => {
   const action = String(body.action ?? '');
 
   try {
+    if (body.object === 'whatsapp_business_account') return await metaStatuses(body);
+
     if (action === 'seed-demo') return await seedDemo(req, body);
 
     if (action === 'tick' && CRON_SECRET && req.headers.get('x-cron-secret') === CRON_SECRET) return await tick(null);

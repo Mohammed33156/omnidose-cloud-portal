@@ -100,3 +100,16 @@ returns text language sql stable security definer set search_path = public, auth
 $$;
 revoke all on function public.email_for_username(text) from public;
 grant execute on function public.email_for_username(text) to anon, authenticated;
+
+-- 5. WhatsApp delivery statuses from Meta's webhook (for troubleshooting) ---
+
+create table if not exists public.wa_status (
+  id         text primary key,          -- Meta message id
+  status     text,                      -- sent | delivered | read | failed
+  recipient  text,
+  error      text,
+  raw        jsonb,
+  updated_at timestamptz not null default now()
+);
+alter table public.wa_status enable row level security;
+grant all on public.wa_status to service_role;
