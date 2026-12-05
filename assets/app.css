@@ -356,6 +356,30 @@ html:not([lang='ar']) .day-h { text-transform: uppercase; letter-spacing: .08em;
 .mydev small { color: var(--muted); font-size: 12.5px; }
 .danger-zone { display: flex; gap: 10px; flex-wrap: wrap; }
 
+/* ---------- Full-screen dose alerts ---------- */
+.alert-bg { position: fixed; inset: 0; z-index: 70; display: grid; place-items: center; padding: 16px; animation: fade .2s; }
+.alert-bg.patient { background: radial-gradient(80% 60% at 50% 0%, rgba(46, 197, 166, .55), transparent 70%), linear-gradient(160deg, var(--b600), var(--b950)); }
+.alert-bg.caregiver { background: radial-gradient(80% 60% at 50% 0%, rgba(240, 120, 60, .55), transparent 70%), linear-gradient(160deg, #7a2a1e, #2a0d0a); }
+.alert-card { width: 100%; max-width: 440px; text-align: center; color: #fff; display: grid; gap: 12px; justify-items: center; }
+.alert-ico { width: 92px; height: 92px; border-radius: 50%; display: grid; place-items: center; background: rgba(255, 255, 255, .14); box-shadow: 0 0 0 0 rgba(255, 255, 255, .5); animation: ring 1.4s infinite; }
+.alert-ico .ic-lg { width: 44px; height: 44px; }
+.alert-bg.patient .alert-ico { color: var(--m300); }
+.alert-bg.caregiver .alert-ico { color: #ffb38a; }
+@keyframes ring { 0% { box-shadow: 0 0 0 0 rgba(255, 255, 255, .45); } 70% { box-shadow: 0 0 0 26px rgba(255, 255, 255, 0); } 100% { box-shadow: 0 0 0 0 rgba(255, 255, 255, 0); } }
+.alert-card small { color: rgba(255, 255, 255, .75); font-weight: 600; }
+.alert-card h2 { font-size: 30px; line-height: 1.2; }
+.alert-time { font-size: 56px; font-weight: 800; letter-spacing: -.02em; line-height: 1; }
+.alert-sub { color: rgba(255, 255, 255, .85); font-size: 15px; }
+.alert-sub b { font-variant-numeric: tabular-nums; }
+.alert-meds { display: grid; gap: 8px; width: 100%; }
+.alert-meds > div { display: flex; align-items: center; gap: 10px; background: rgba(255, 255, 255, .1); border: 1px solid rgba(255, 255, 255, .15); border-radius: 14px; padding: 10px 14px; text-align: start; }
+.alert-meds span:first-child { color: var(--m300); display: inline-flex; }
+.alert-btns { display: grid; gap: 10px; width: 100%; margin-top: 6px; }
+.alert-btns .btn-ghost { background: transparent; color: #fff; border-color: rgba(255, 255, 255, .35); }
+.alert-big { padding: 18px 20px; font-size: 17px; text-decoration: none; }
+.wa-details { margin-top: 14px; }
+.wa-details summary { cursor: pointer; font-size: 13px; font-weight: 600; color: var(--muted); display: flex; align-items: center; gap: 6px; }
+
 /* ---------- Modal + Toast ---------- */
 .modal-bg { position: fixed; inset: 0; background: rgba(8, 27, 37, .45); z-index: 60; display: grid; place-items: center; padding: 16px; animation: fade .15s; }
 .modal { background: #fff; width: 100%; max-width: 520px; max-height: calc(100vh - 32px); overflow: auto; border-radius: 24px; padding: 22px; box-shadow: 0 30px 80px -20px rgba(8, 27, 37, .5); }

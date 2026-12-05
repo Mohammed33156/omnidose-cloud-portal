@@ -307,7 +307,7 @@
     dev.test = next;
     if (same && prev.status === 'waiting' && next.status === 'escalated') {
       logAct(dev, 'a_escalated', { n: next.minutes, name: next.caregiverName }, 'warn');
-      chime(); toast(t('tEscalated', { name: L(next.caregiverName) }), 'warn'); db.save();
+      toast(t('tEscalated', { name: L(next.caregiverName) }), 'warn'); db.save();
     }
     if (same && prev.status === 'waiting' && next.status === 'taken') {
       logAct(dev, 'a_taken', { name: dev.patient.name, t: next.slotTime }, 'ok');
@@ -316,6 +316,22 @@
     }
     const sig = (x) => x.status + '|' + x.messages.map((m) => m.state + (m.delivery || '')).join(',');
     return !same || sig(prev) !== sig(next);
+  }
+  async function pollRecent() {
+    const ids = db.myDevices().map((d) => d.id); if (!ids.length) return;
+    const since = new Date(Date.now() - 30 * MIN).toISOString();
+    const { data, error } = await sb.from('alert_tests').select('*').in('device_id', ids).gte('started_at', since).order('started_at', { ascending: false });
+    if (error || !data) return;
+    let changed = false; const done = new Set();
+    data.forEach((r) => {
+      if (done.has(r.device_id)) return; done.add(r.device_id); // newest test per device only
+      const d = S.db.devices.find((x) => x.id === r.device_id); if (!d) return;
+      if (r.status === 'cancelled') { if (d.test && d.test.id === r.id) { d.test = null; changed = true; } return; }
+      if (d.test && d.test.id !== r.id && d.test.startedAt > Date.parse(r.started_at)) return;
+      if (applyTestRow(d, r)) changed = true;
+      onTestEvent(d);
+    });
+    if (changed) safeRender();
   }
   async function refreshTest(dev) {
     const id = dev.test && dev.test.id; if (!id) return;
@@ -450,21 +466,85 @@
     box.appendChild(el);
     setTimeout(() => el.remove(), 3400);
   }
-  function chime() {
-    if (!S.user || !S.user.settings.sound) return;
+  // ---- Sound: one shared AudioContext, unlocked by the first tap (browsers require a gesture).
+  let actx = null, loopTimer = null;
+  function audio() {
     try {
-      const Ctx = window.AudioContext || window.webkitAudioContext; if (!Ctx) return;
-      const ctx = new Ctx();
-      [660, 880].forEach((f, i) => {
+      if (!actx) { const C = window.AudioContext || window.webkitAudioContext; if (!C) return null; actx = new C(); }
+      if (actx.state === 'suspended') actx.resume();
+      return actx;
+    } catch (e) { return null; }
+  }
+  document.addEventListener('pointerdown', () => { audio(); }, { capture: true });
+  function tone(freqs, step, len, vol) {
+    if (!S.user || !S.user.settings.sound) return;
+    const ctx = audio(); if (!ctx) return;
+    try {
+      freqs.forEach((f, i) => {
+        const at = ctx.currentTime + 0.02 + i * step;
         const o = ctx.createOscillator(), g = ctx.createGain();
         o.type = 'sine'; o.frequency.value = f;
-        g.gain.setValueAtTime(0.0001, ctx.currentTime + i * 0.18);
-        g.gain.exponentialRampToValueAtTime(0.08, ctx.currentTime + i * 0.18 + 0.02);
-        g.gain.exponentialRampToValueAtTime(0.0001, ctx.currentTime + i * 0.18 + 0.3);
-        o.connect(g); g.connect(ctx.destination); o.start(ctx.currentTime + i * 0.18); o.stop(ctx.currentTime + i * 0.18 + 0.32);
+        g.gain.setValueAtTime(0.0001, at);
+        g.gain.exponentialRampToValueAtTime(vol, at + 0.02);
+        g.gain.exponentialRampToValueAtTime(0.0001, at + len);
+        o.connect(g); g.connect(ctx.destination); o.start(at); o.stop(at + len + 0.02);
       });
     } catch (e) { /* audio unavailable */ }
   }
+  const SOUNDS = {
+    gentle: () => tone([660, 880], 0.18, 0.3, 0.1),
+    patient: () => tone([523, 659, 784, 1047, 784, 1047], 0.2, 0.32, 0.22),
+    urgent: () => tone([988, 740, 988, 740, 988, 740], 0.15, 0.13, 0.3),
+  };
+  const chime = () => SOUNDS.gentle();
+  function alarm(kind) {
+    stopAlarm();
+    SOUNDS[kind]();
+    loopTimer = setInterval(() => SOUNDS[kind](), kind === 'urgent' ? 1600 : 2800);
+    try { if (navigator.vibrate) navigator.vibrate(kind === 'urgent' ? [500, 150, 500, 150, 500] : [300, 200, 300]); } catch (e) { /* no vibration */ }
+  }
+  function stopAlarm() { clearInterval(loopTimer); loopTimer = null; }
+  function notify(title, body) {
+    try {
+      if ('Notification' in window && Notification.permission === 'granted') {
+        new Notification(title, { body, icon: 'assets/omnidose-device.jpg', tag: 'omnidose', renotify: true, requireInteraction: true });
+      }
+    } catch (e) { /* notifications unavailable */ }
+  }
+
+  // ---- Which alerts this screen shows: the patient's screen, the caregiver's phone, or both (demo on one device).
+  S.role = store.get('omnidose.role') || 'both';
+  function markSeen(key) {
+    let seen = [];
+    try { seen = JSON.parse(store.get('omnidose.seen') || '[]'); } catch (e) { seen = []; }
+    if (seen.includes(key)) return false;
+    seen.push(key); store.set('omnidose.seen', JSON.stringify(seen.slice(-60)));
+    return true;
+  }
+  // Called whenever a device's test changes (locally, after a server reply, or from polling).
+  function onTestEvent(dev) {
+    const tst = dev.test; if (!tst) return;
+    const now = Date.now();
+    const showPatient = S.role !== 'caregiver', showCaregiver = S.role !== 'patient';
+    if (tst.status === 'waiting' && now - tst.startedAt < 10 * MIN && markSeen(tst.id + ':start') && showPatient) {
+      showAlert('patient', dev);
+      notify(t('alertPatientTitle', null, dev.patient.lang), medsText(tst.meds, dev.patient.lang));
+    }
+    if (tst.status === 'escalated' && now - (tst.escalatedAt || now) < 10 * MIN && markSeen(tst.id + ':esc') && showCaregiver) {
+      showAlert('caregiver', dev);
+      notify(t(dev.patient.gender === 'f' ? 'alertCgTitle_f' : 'alertCgTitle', { patient: L(dev.patient.name), t: fmtHM(tst.slotTime) }), t('alertCgSub', { n: num(tst.minutes) }));
+    }
+    if (tst.status === 'taken' && markSeen(tst.id + ':taken')) {
+      if (S.alert && S.alert.testId === tst.id) closeAlert();
+      if (showCaregiver && !showPatient) { chime(); notify(t(dev.patient.gender === 'f' ? 'tTakenCg_f' : 'tTakenCg', { patient: L(dev.patient.name), t: fmtHM(tst.slotTime) }), ''); toast(t(dev.patient.gender === 'f' ? 'tTakenCg_f' : 'tTakenCg', { patient: L(dev.patient.name), t: fmtHM(tst.slotTime) })); }
+    }
+  }
+  function showAlert(type, dev) {
+    S.alert = { type, devId: dev.id, testId: dev.test.id };
+    alarm(type === 'patient' ? 'patient' : 'urgent');
+    render();
+  }
+  function closeAlert() { stopAlarm(); S.alert = null; render(); }
 
   /* ------------------------------------------------------------------ */
   /* WhatsApp + test escalation                                           */
@@ -511,12 +591,10 @@
         const res = await callFn('start', { deviceId: dev.id, minutes: dev.alerts.escalateAfter, fast, slotTime, meds, texts });
         dev.test = rowToTest(res.test);
         logAct(dev, 'a_test_started', { name: dev.patient.name }, 'wa');
-        db.save(); chime();
-        const m = dev.test.messages[0];
-        if (m && m.state === 'failed') toast(t('ms_failed') + ': ' + (m.error || ''), 'warn');
-        else toast(t('tTestSent', { name: L(dev.patient.name) }));
+        db.save();
+        toast(t('tTestSent', { name: L(dev.patient.name) }));
       } catch (e) { toast(t('tServerFail') + ' ' + e.message, 'warn'); }
-      S.busy = null; render();
+      S.busy = null; render(); onTestEvent(dev);
       return;
     }
 
@@ -526,9 +604,9 @@
     };
     sendLocal(dev, { to: dev.patient.phone, name: dev.patient.name, kind: 'patient_reminder', text: texts.patient });
     logAct(dev, 'a_test_started', { name: dev.patient.name }, 'wa');
-    db.save(); chime();
+    db.save();
     toast(t('tTestSent', { name: L(dev.patient.name) }));
-    render();
+    render(); onTestEvent(dev);
   }
   async function drawerOpened(dev) {
     const tst = dev.test; if (!tst || tst.status !== 'waiting') return;
@@ -540,7 +618,7 @@
         const res = await callFn('drawer', { testId: tst.id, text: takenText(dev, tst) });
         applyTestRow(dev, res.test);
       } catch (e) { toast(t('tServerFail') + ' ' + e.message, 'warn'); }
-      S.busy = null; render();
+      S.busy = null; render(); onTestEvent(dev);
       return;
     }
     tst.status = 'taken'; tst.takenAt = Date.now();
@@ -549,7 +627,7 @@
       sendLocal(dev, { to: cg.phone, name: cg.name, kind: 'caregiver_taken', text: takenText(dev, tst) });
       logAct(dev, 'a_shared', { name: cg.name }, 'wa');
     }
-    db.save(); toast(t('tTaken')); render();
+    db.save(); toast(t('tTaken')); render(); onTestEvent(dev);
   }
   async function cancelTest(dev) {
     const tst = dev.test; if (!tst) return;
@@ -566,8 +644,8 @@
       sendLocal(dev, { to: cg.phone, name: cg.name, kind: 'caregiver_escalation', text: tst.escalateText || testTexts(dev, tst.slotTime, tst.meds).escalate });
       logAct(dev, 'a_escalated', { n: tst.minutes, name: cg.name }, 'warn');
     }
-    db.save(); chime();
-    if (S.user && dev.ownerId === S.user.id) toast(t('tEscalated', { name: L(tst.caregiverName) }), 'warn');
+    db.save();
+    if (S.user && dev.ownerId === S.user.id) { toast(t('tEscalated', { name: L(tst.caregiverName) }), 'warn'); onTestEvent(dev); }
   }
   // Called every second. Returns true when something changed and the page should redraw.
   function checkTests() {
@@ -580,18 +658,17 @@
     if (!S.user) return false;
     db.myDevices().forEach((d) => {
       const tst = d.test;
-      // Keep polling while waiting, and for 3 minutes after, to pick up delivery statuses.
-      if (!tst || tst.syncing || (tst.status !== 'waiting' && now - tst.startedAt > 180000 && now - (tst.takenAt || tst.escalatedAt || 0) > 180000)) return;
       // Time is up: ask the server to escalate now (the minute job is the backup when no page is open).
-      if (tst.status === 'waiting' && now >= tst.dueAt && !tst.tickSent) {
+      if (tst && tst.status === 'waiting' && now >= tst.dueAt && !tst.tickSent && !tst.syncing) {
         tst.tickSent = true; tst.syncing = true;
-        callFn('tick').catch(() => {}).then(() => refreshTest(d)).finally(() => { tst.syncing = false; });
-      } else if (now - (tst.lastPoll || 0) > 5000) {
-        // Poll so a phone and a laptop see the same state.
-        tst.lastPoll = now; tst.syncing = true;
-        refreshTest(d).finally(() => { tst.syncing = false; });
+        callFn('tick').catch(() => {}).then(() => refreshTest(d)).finally(() => { tst.syncing = false; onTestEvent(d); });
       }
     });
+    // Every 4 s: pick up tests started or changed on another phone or computer.
+    if (now - (S.lastPoll || 0) > 4000 && !S.polling) {
+      S.lastPoll = now; S.polling = true;
+      pollRecent().catch(() => {}).finally(() => { S.polling = false; });
+    }
     return false;
   }
 
@@ -666,7 +743,7 @@
       '</div><nav class="tabs" aria-label="Main">' + TABS.map(([k, i, l]) => '<button class="tab' + (S.tab === k ? ' on' : '') + '" data-act="tab" data-tab="' + k + '"' + (S.tab === k ? ' aria-current="page"' : '') + '>' + ic(i, 'ic-sm') + esc(t(l)) + '</button>').join('') + '</nav></header>' +
       '<main class="page" id="main">' + body + '<p class="foot">' + esc(t('footer')) + '</p></main>' +
       '<nav class="bottomnav" aria-label="Main">' + TABS.map(([k, i, l]) => '<button class="' + (S.tab === k ? 'on' : '') + '" data-act="tab" data-tab="' + k + '">' + ic(i) + esc(t(l)) + '</button>').join('') + '</nav>' +
-      viewModal();
+      viewModal() + viewAlert();
   }
 
   /* ------------------------------------------------------------------ */
@@ -752,8 +829,8 @@
     if (!tst || tst.status === 'idle') {
       body = '<p class="card-sub">' + esc(t('testDesc', { patient: L(dev.patient.name), n: num(dev.alerts.escalateAfter), caregiver: cgName })) + '</p>' +
         (fast ? '<div class="note" style="margin-bottom:12px">' + ic('info', 'ic-sm') + esc(t('fastOn')) + '</div>' : '') +
-        (usesPlaceholder ? '<div class="note warn" style="margin-bottom:12px">' + ic('phone', 'ic-sm') + esc(t('placeholderPhone')) + '</div>' : '') +
-        '<button class="btn btn-wa btn-block" data-act="testStart"' + (S.busy ? ' disabled' : '') + '>' + ic('chat', 'ic-sm') + esc(S.busy === 'test' ? t('loading') : t('testStart')) + '</button>';
+        '<div class="note" style="margin-bottom:12px">' + ic('phone', 'ic-sm') + esc(t('twoPhones')) + '</div>' +
+        '<button class="btn btn-wa btn-block" data-act="testStart"' + (S.busy ? ' disabled' : '') + '>' + ic('bell', 'ic-sm') + esc(S.busy === 'test' ? t('loading') : t('testStart')) + '</button>';
     } else {
       const waiting = tst.status === 'waiting', taken = tst.status === 'taken', esc8 = tst.status === 'escalated';
       const unitMs = tst.fast ? 1000 : MIN;
@@ -771,7 +848,7 @@
         '<div class="wa-bubble" dir="auto">' + esc(m.text) + '</div><div class="wa-meta"><span>' + esc(msgStatus(m)) + '</span><span>' + esc(fmtTs(m.at)) + '</span></div></div>').join('');
       body = '<div class="steps">' + steps + '</div><div class="btn-row">' + btns + '</div>' +
         (waiting && !CLOUD && !tst.fast && unitMs === MIN ? '<div class="note" style="margin-top:12px">' + ic('info', 'ic-sm') + esc(t('keepOpen')) + '</div>' : '') +
-        '<h3 style="font-size:14px;margin-top:16px">' + esc(t('waPreview')) + '</h3><div class="wa-list">' + msgs + '</div>';
+        '<details class="wa-details"><summary>' + ic('chat', 'ic-sm') + esc(t('waPreview')) + ' · ' + esc(t('waPending')) + '</summary><div class="wa-list">' + msgs + '</div></details>';
     }
     return '<section class="card test-card o2"><div class="card-h"><h2>' + ic('flask') + esc(t('testTitle')) + '</h2><span class="badge wa">' + esc(t('testBadge')) + '</span></div>' + body + '</section>';
   }
@@ -871,6 +948,12 @@
   /* ------------------------------------------------------------------ */
   /* Views: account                                                       */
   /* ------------------------------------------------------------------ */
+  function notifControl() {
+    if (!('Notification' in window)) return '<span class="badge grey">' + esc(t('notifNone')) + '</span>';
+    if (Notification.permission === 'granted') return '<span class="badge mint">' + esc(t('notifGranted')) + '</span>';
+    if (Notification.permission === 'denied') return '<span class="badge warn">' + esc(t('notifDenied')) + '</span>';
+    return '<button class="btn btn-soft btn-sm" data-act="enableNotif">' + ic('bell', 'ic-sm') + esc(t('notifOn')) + '</button>';
+  }
   function viewAccount() {
     const u = S.user; const st = u.settings; const devs = db.myDevices(); const cur = curDevice();
     const profile = '<section class="card"><div class="prof"><span class="avatar lg">' + esc(initials(L(u.name, 'en'))) + '</span><div><b>' + esc(L(u.name)) + '</b><small><span class="ltr">@' + esc(u.username) + '</span> · ' + esc(t(u.role === 'patient' ? 'rolePatient' : 'roleCaregiver')) + '</small></div></div>' +
@@ -882,7 +965,9 @@
     const settings = '<section class="card"><div class="card-h"><h2>' + ic('sliders') + esc(t('appSettings')) + '</h2></div>' +
       '<div class="row-toggle"><div><b>' + esc(t('language')) + '</b></div><div class="seg"><button class="' + (S.lang === 'ar' ? 'on' : '') + '" data-act="setLang" data-v="ar">العربية</button><button class="' + (S.lang === 'en' ? 'on' : '') + '" data-act="setLang" data-v="en">English</button></div></div>' +
       '<div class="row-toggle"><div><b>' + esc(t('timeFormat')) + '</b></div><div class="seg"><button class="' + (st.timeFormat !== '24' ? 'on' : '') + '" data-act="setTime" data-v="12">' + esc(t('h12')) + '</button><button class="' + (st.timeFormat === '24' ? 'on' : '') + '" data-act="setTime" data-v="24">' + esc(t('h24')) + '</button></div></div>' +
-      '<div class="row-toggle"><div><b>' + esc(t('sound')) + '</b></div><span class="switch"><input type="checkbox" data-change="sound"' + (st.sound ? ' checked' : '') + '><i></i></span></div>' +
+      '<div class="row-toggle"><div><b>' + esc(t('roleH')) + '</b><small>' + esc(t('roleSub')) + '</small></div><div class="seg">' + ['patient', 'caregiver', 'both'].map((r) => '<button class="' + (S.role === r ? 'on' : '') + '" data-act="setRole" data-v="' + r + '">' + esc(t('role_' + r)) + '</button>').join('') + '</div></div>' +
+      '<div class="row-toggle"><div><b>' + esc(t('sound')) + '</b></div><div class="btn-row" style="align-items:center"><button class="btn btn-soft btn-sm" data-act="testSound">' + ic('volume', 'ic-sm') + esc(t('testSound')) + '</button><span class="switch"><input type="checkbox" data-change="sound"' + (st.sound ? ' checked' : '') + '><i></i></span></div></div>' +
+      '<div class="row-toggle"><div><b>' + esc(t('notif')) + '</b><small>' + esc(t('notifSub')) + '</small></div>' + notifControl() + '</div>' +
       '<div class="row-toggle"><div><b>' + esc(t('fastDemo')) + '</b><small>' + esc(t('fastDemoSub')) + '</small></div><span class="switch"><input type="checkbox" data-change="fastDemo"' + (st.fastDemo ? ' checked' : '') + '><i></i></span></div></section>';
 
     const pass = '<section class="card"><div class="card-h"><h2>' + ic('lock') + esc(t('changePass')) + '</h2></div><form class="form-stack" data-form="password" novalidate>' +
@@ -899,6 +984,36 @@
 
     return '<div class="page-head"><div><h1>' + esc(t('accountH')) + '</h1><p>' + esc(t('accountSub')) + '</p></div></div>' +
       '<div class="cols"><div>' + profile + pass + '</div><div>' + settings + mydev + sec + '</div></div>';
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* Full-screen dose alerts (patient reminder / caregiver escalation)    */
+  /* ------------------------------------------------------------------ */
+  function viewAlert() {
+    const a = S.alert; if (!a) return '';
+    const dev = S.db.devices.find((d) => d.id === a.devId);
+    const tst = dev && dev.test;
+    if (!dev || !tst || tst.id !== a.testId) return '';
+    const pl = a.type === 'patient' ? dev.patient.lang || S.lang : S.lang;
+    const meds = tst.meds.length ? '<div class="alert-meds">' + tst.meds.map((m) => '<div><span>' + ic('pill', 'ic-sm') + '</span><b>' + esc(L(m.name, pl)) + ' <span class="ltr">' + esc(m.strength) + '</span></b></div>').join('') + '</div>' : '';
+    if (a.type === 'patient') {
+      const waiting = tst.status === 'waiting';
+      return '<div class="alert-bg patient" role="alertdialog" aria-modal="true" aria-label="' + esc(t('alertPatientTitle', null, pl)) + '" dir="' + (pl === 'ar' ? 'rtl' : 'ltr') + '" lang="' + pl + '"><div class="alert-card">' +
+        '<div class="alert-ico">' + ic('bell', 'ic-lg') + '</div>' +
+        '<small>' + esc(L(dev.patient.name, pl)) + ' · ' + esc(L(dev.name, pl)) + '</small>' +
+        '<h2>' + esc(t('alertPatientTitle', null, pl)) + '</h2><div class="alert-time">' + esc(fmtHM(tst.slotTime, pl)) + '</div>' + meds +
+        (waiting ? '<p class="alert-sub">' + esc(t('alertPatientSub', { name: L(tst.caregiverName || (dev.caregivers[0] || {}).name, pl) }, pl)) + ' <b class="ltr" data-mmss="' + tst.dueAt + '">' + mmss(tst.dueAt - Date.now()) + '</b></p>' : '') +
+        '<div class="alert-btns">' + (waiting ? '<button class="btn btn-mint btn-block alert-big" data-act="alertTaken">' + ic('drawer') + esc(t('alertTaken', null, pl)) + '</button>' : '') +
+        '<button class="btn btn-ghost btn-block" data-act="alertClose">' + esc(t(waiting ? 'alertMute' : 'close', null, pl)) + '</button></div></div></div>';
+    }
+    const cg = dev.caregivers[0];
+    const phone = dev.patient.phone || '';
+    return '<div class="alert-bg caregiver" role="alertdialog" aria-modal="true" aria-label="' + esc(t('alertCgKicker')) + '"><div class="alert-card">' +
+      '<div class="alert-ico">' + ic('alert', 'ic-lg') + '</div><small>' + esc(t('alertCgKicker')) + (cg ? ' · ' + esc(L(cg.name)) : '') + '</small>' +
+      '<h2>' + esc(t(dev.patient.gender === 'f' ? 'alertCgTitle_f' : 'alertCgTitle', { patient: L(dev.patient.name), t: fmtHM(tst.slotTime) })) + '</h2>' +
+      '<p class="alert-sub">' + esc(t('alertCgSub', { n: num(tst.minutes) })) + '</p>' + meds +
+      '<div class="alert-btns"><a class="btn btn-wa btn-block alert-big" href="tel:' + esc(phone.replace(/[^+\d]/g, '')) + '" data-act="alertClose">' + ic('phone') + esc(t('alertCall', { name: L(dev.patient.name) })) + ' <span class="ltr">' + esc(phone) + '</span></a>' +
+      '<button class="btn btn-ghost btn-block" data-act="alertClose">' + esc(t('alertDismiss')) + '</button></div></div></div>';
   }
 
   /* ------------------------------------------------------------------ */
@@ -1146,6 +1261,14 @@
     setTime(el) { S.user.settings.timeFormat = el.dataset.v; db.save(); render(); },
     testStart() { startTest(curDevice()); },
     testDrawer() { drawerOpened(curDevice()); },
+    alertTaken() { const a = S.alert; stopAlarm(); const d = a && S.db.devices.find((x) => x.id === a.devId); S.alert = null; if (d) drawerOpened(d); else render(); },
+    alertClose() { closeAlert(); },
+    setRole(el) { S.role = el.dataset.v; store.set('omnidose.role', S.role); render(); toast(t('tSaved')); },
+    enableNotif() {
+      if (!('Notification' in window)) { toast(t('notifNone'), 'warn'); return; }
+      Notification.requestPermission().then(() => { render(); if (Notification.permission === 'granted') notify('OmniDose', t('notifOk')); });
+    },
+    testSound() { audio(); alarm('patient'); setTimeout(stopAlarm, 3000); },
     testCancel() { cancelTest(curDevice()); },
     testClear() { const d = curDevice(); d.test = null; db.save(); render(); },
     restart() {
@@ -1181,7 +1304,7 @@
     if (S.menuOpen && !e.target.closest('.devmenu')) { S.menuOpen = false; if (!el) { render(); return; } }
     if (!el) return;
     const fn = ACTIONS[el.dataset.act];
-    if (fn) { if (el.tagName === 'A') e.preventDefault(); fn(el, e); }
+    if (fn) { if (el.tagName === 'A' && !/^tel:/.test(el.getAttribute('href') || '')) e.preventDefault(); fn(el, e); }
   });
   document.addEventListener('submit', (e) => {
     const f = e.target.closest('form[data-form]'); if (!f) return;
@@ -1196,7 +1319,7 @@
     if (e.target.dataset && e.target.dataset.change === 'vol') { const o = $('[data-vol]'); if (o) o.textContent = num(Number(e.target.value)); }
   });
   document.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape') { if (S.modal) closeModal(); else if (S.menuOpen) { S.menuOpen = false; render(); } }
+    if (e.key === 'Escape') { if (S.alert) closeAlert(); else if (S.modal) closeModal(); else if (S.menuOpen) { S.menuOpen = false; render(); } }
   });
   window.addEventListener('storage', (e) => { if (!CLOUD && e.key === KEY_DB) { db.load(); if (S.user) S.user = S.db.users.find((u) => u.id === S.user.id) || null; render(); } });
 
